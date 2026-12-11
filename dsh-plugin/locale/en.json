@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "xcapi-gateway",
+    "description": "Keeps long sessions alive. Installs and starts a local gateway that folds oversized request bodies before they leave the machine, and points Codex and Magpie at it when they are present.",
+    "detail": "docs/DETAIL.md"
+  }
+}

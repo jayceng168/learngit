@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Runtime output
+*.log
+gateway.log
+plugin.log
+summary_cache.json
+
+# Local backups written by the installer
+*.bak-gw
+
+# Packaged artifacts
+*.zip
+*.7z
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

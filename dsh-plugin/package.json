@@ -1,0 +1,25 @@
+{
+  "name": "@local/xcapi-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Keeps long sessions alive by folding oversized request bodies before they leave the machine.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "gateway",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "xcapi-gateway",
+    "description": "长会话保活。安装并启动本地网关，在请求发出前折叠超限的请求体，并把 Codex、Magpie 一并接到网关上。",
+    "detail": "docs/DETAIL.md"
+  }
+}
