@@ -5,6 +5,25 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-11
+
+为提交到 [dsh-plugin.org](https://dsh-plugin.org/) 插件市场做的结构适配。功能没变。
+
+### Changed
+
+- **插件移到仓库根目录**：根目录现在是插件包（`package.json` + `index.js` + `cordis.patch.yml`），
+  不再放在 `dsh-plugin/` 子目录。插件市场只扫描仓库根目录的 `package.json`，嵌套结构无法被识别。
+- **删除重复载荷**：`dsh-plugin/gateway/` 与 `gateway/` 原本是同一份代码的两份拷贝（靠 `tools/sync-payload.ps1` 同步），
+  现在只保留 `gateway/`，同步脚本一并删除。
+- 包名从 `@local/xcapi-gateway` 改为 `dsh-xcapi-gateway`，去掉 `private`，补齐 `license` / `repository` / `keywords`，
+  为后续发布 npm 包做准备（发到 npm 后才会出现在 DSH 的插件中心）。
+- README 增加收录声明与 `dsh plugin --profile web add github:jayceng168/learngit` 源码安装命令。
+
+### Note
+
+- 从本仓库源码安装得到的包名是 `dsh-xcapi-gateway`；此前以 `@local/xcapi-gateway` 本地链接安装的实例不受影响，
+  两者不要同时启用。
+
 ## [1.0.0] - 2026-12-11
 
 首个可用版本。下面每一条都对着真实上游验证过，不是设计意图。
@@ -51,5 +70,6 @@
   所以不存在"一个进程内插件同时改三条线"的形态。
 - DSH 插件以 `link:` 方式安装，仓库目录不能移动或删除，否则插件加载失败。
 
-[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/jayceng168/learngit/releases/tag/v1.0.1
 [1.0.0]: https://github.com/jayceng168/learngit/releases/tag/v1.0.0

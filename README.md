@@ -1,36 +1,38 @@
 # xcapi-gateway
 
-让 **DSH / Codex CLI / Magpie** 在星匣（xingchiapi）这类中转上不再撞「100 轮会话上限」，
-并顺手把偶发的 5xx / 524 / 连接重置自动重试掉。
+装完之后，**DSH / Codex CLI / Magpie** 的长会话不会再被上游的「100 轮上限」掐断，
+偶发的 5xx / 524 / 连接重置也会自动重试。
 
-> `session_turn_limit_exceeded` 是**上游服务端**的限制，客户端里没有开关。
+本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
+> `session_turn_limit_exceeded` 是**上游服务端**的限制（星匣这类中转），客户端里没有开关。
 > 本项目不改上游，而是在**请求发出前**重新组织对话，让它的计数永远不越线——内容不删。
 
 实测口径：`assistant 消息数 + 各类 *_call 条目数 ≥ 100` 即报错。网关默认把上限定在 85，留余量。
 
 ---
 
-## 仓库结构
+## 安装
+
+### 作为 DSH 插件（推荐）
 
 ```
-gateway/      独立网关：Python 实现 + 一键安装脚本（DSH / Codex / Magpie 都能接）
-dsh-plugin/   DSH 插件包：装进 DSH 后自动部署并拉起网关、顺带接好 Codex 和 Magpie
-tools/        维护脚本（把 gateway/ 的载荷同步进插件包）
+dsh plugin --profile web add github:jayceng168/learngit
 ```
 
-## 装法一：作为 DSH 插件（推荐）
-
-在 **插件 → 添加插件** 里选 `dsh-plugin/` 目录；或用 `plugin_manager`：
+桌面宿主把 `web` 换成 `desktop`：
 
 ```
-plugin_manager(action: "install_bundle", target: "<repo>\\dsh-plugin")
+dsh plugin --profile desktop add github:jayceng168/learngit
 ```
 
-插件在每次启动时自己完成：把网关装到 `%LOCALAPPDATA%\xcapi-gateway`、拉起
-`127.0.0.1:3455`、给 Codex 补 provider、把 Magpie 的 `base` 指过来。缺什么补什么，
-已经对了就不动，不覆盖手改的 `gateway_config.json`。
+装好后重启 DSH。插件在每次启动时自己完成：把网关装到 `%LOCALAPPDATA%\xcapi-gateway`、
+拉起 `127.0.0.1:3455`、给 Codex 补 provider、把 Magpie 的 `base` 指过来。
+缺什么补什么，已经对了就不动，不覆盖手改的 `gateway_config.json`。
 
-## 装法二：双击脚本（没有 DSH 的机器）
+也可以在 **插件 → 添加插件** 里直接选本仓库目录。
+
+### 没有 DSH 的机器
 
 ```
 gateway\install.cmd      # 双击，自动探测 DSH / Codex / Magpie 并全部接线
@@ -40,9 +42,23 @@ gateway\uninstall.cmd    # 还原
 带参数：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1 -All
-powershell -ExecutionPolicy Bypass -File install.ps1 -Dsh | -Codex | -Magpie
-powershell -ExecutionPolicy Bypass -File install.ps1 -All -DryRun    # 只看会改什么
+powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All
+powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -Dsh | -Codex | -Magpie
+powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All -DryRun    # 只看会改什么
+```
+
+## 仓库结构
+
+仓库根目录**就是插件包**（`package.json` + `index.js` 导出 `apply(ctx)`），
+网关本体在 `gateway/`，两边是同一份代码，没有第二份副本。
+
+```
+package.json        插件清单（dsh.bundle.patch 指向 cordis.patch.yml）
+index.js            插件入口：部署载荷、拉起网关、接线 Codex / Magpie
+cordis.patch.yml    注入 DSH 的 bundle 补丁
+gateway/            独立网关：gateway.py / run.py / 一键安装脚本
+locale/             插件文案（zh / en）
+docs/DETAIL.md      实现细节：折叠、摘要、重试怎么做的
 ```
 
 ## 它做了什么
@@ -66,15 +82,27 @@ DSH / Codex / Magpie
 | 折叠后仍超上下文预算 | 按窗口**摘要**（调模型压缩，带缓存） | 有，但保留要点 |
 | 摘要失败 | 退回截断，并标注省略了多少 | 有 |
 
+两条线都支持：`POST /v1/responses`（Codex / DSH）与 `POST /v1/chat/completions`（Magpie），
+各自计数、各自折叠。`GET /healthz` 返回 `{"ok": true, ...}`。
+
+## 实测结论
+
+- 上游的拒绝阈值是**单元数 ≥ 100**：99 通过，100 返回 400。
+- 把 200 轮对话折叠成 0 个单元后请求返回 200，且模型答出了埋在早期轮次里的标记串 `ZEBRA-7731`。
+- 真实流量连续 26 次折叠，0 次 400。
+- 重试路径桩测：`503 ×2 → 200`，2.0 秒。
+- 摘要路径：7628 token 的早期段落压到 697 token，关键标记保留。
+
 ## 限制（如实说明）
 
 - 上游那条限制本身没有被删掉，只是请求不再触发它；上游换口径就得跟着改。
 - 只保护**走网关**的流量。直连 `api.xingchiapi.com` 的客户端照旧撞墙。
 - 折叠后老的工具调用是文本形态，内容完整但结构化语义弱化。
 - 流已经开始后再中断无法重试（只能靠客户端重发）。
-- Magpie 会周期性重写自己的配置，被改回时重跑一次 `install.ps1 -Magpie`。
+- Magpie 会周期性重写自己的配置，被改回时重跑一次 `gateway\install.ps1 -Magpie`。
 - Codex 没有请求改写钩子，只能通过 `model_providers` 指过来；DSH 有真插件 API，
   Magpie 的接入点是它的模型注册表——三个客户端的扩展点不同，这是"一个插件"的边界。
+- 需要本机有 Python（网关是 Python 写的）。
 
 ## 排查
 
@@ -83,15 +111,15 @@ DSH / Codex / Magpie
 %LOCALAPPDATA%\xcapi-gateway\plugin.log    插件：安装、启动、接线
 ```
 
-手动控制：`powershell -File manage.ps1 status|restart|log|test`
+手动控制：
+
+```powershell
+powershell -File gateway\manage.ps1 status|start|stop|restart|log|test
+```
 
 ## 维护
 
-改了 `gateway/gateway.py` 后，把载荷同步进插件包：
-
-```powershell
-powershell -File tools\sync-payload.ps1
-```
+`gateway/` 是唯一一份代码，改完直接提交，没有同步步骤。
 
 ## 变更记录
 

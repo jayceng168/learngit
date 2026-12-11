@@ -1,0 +1,45 @@
+{
+  "name": "dsh-xcapi-gateway",
+  "version": "1.0.1",
+  "type": "module",
+  "description": "Keeps long DSH / Codex / Magpie sessions alive under upstream turn limits by folding oversized request bodies before they leave the machine.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "plugin",
+    "gateway",
+    "proxy",
+    "codex",
+    "magpie"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jayceng168/learngit.git"
+  },
+  "homepage": "https://github.com/jayceng168/learngit#readme",
+  "bugs": {
+    "url": "https://github.com/jayceng168/learngit/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale",
+    "docs",
+    "gateway",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
