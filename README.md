@@ -93,6 +93,10 @@ DSH / Codex / Magpie
 powershell -File tools\sync-payload.ps1
 ```
 
+## 变更记录
+
+见 [CHANGELOG.md](CHANGELOG.md)。版本说明在 [Releases](https://github.com/jayceng168/learngit/releases)。
+
 ## License
 
 MIT
