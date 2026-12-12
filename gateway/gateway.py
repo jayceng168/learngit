@@ -69,7 +69,16 @@ DEFAULTS = {"enabled": True, "mode": "flatten", "unit_limit": 85, "tail_units": 
             # 通用：上游地址、伪装 UA、监听端口、chat/completions 折叠
             "up_host": UP_HOST, "up_port": UP_PORT, "up_scheme": "https",
             "user_agent": SPOOF_UA, "listen_host": LISTEN_HOST, "listen_port": LISTEN_PORT,
-            "chat_enabled": True, "chat_unit_limit": 85}
+            "chat_enabled": True, "chat_unit_limit": 85,
+            # 缓存增强：统计每个请求的真实 usage。上游只缓存 instructions / system 前缀，
+            # 且单个请求最多命中约 2/3 的 prompt token（gpt-6.1-sol 实测）。
+            "cache_stats": True, "cache_target_hit": 0.80,
+            "flatten_split_messages": True, "cache_key_fill": True,
+            "cache_retention": "",
+            # 缓存优先的折叠：把旧轮次原文搬进 instructions（系统提示前缀），input 只留
+            # 最近几轮。instructions 按 instr_fold_block 轮一批追加、批内逐字节不变，
+            # 上游按系统前缀缓存，旧轮次越长命中比例越高（上限仍是约 2/3）。
+            "flatten_into_instructions": True, "instr_fold_block": 5}
 _log_lock = threading.Lock()
 
 
@@ -91,11 +100,187 @@ def log(msg):
 def conf():
     c = dict(DEFAULTS)
     try:
-        with open(CONF_PATH, encoding="utf-8") as f:
+        with open(CONF_PATH, encoding="utf-8-sig") as f:
             c.update(json.load(f) or {})
     except Exception:
         pass
     return c
+
+
+# ---------------------------------------------------------------- 缓存统计
+# 上游返回的 usage 里带 input_tokens / cached_tokens。DSH 的“缓存命中率”就是
+# sum(cached) / sum(input)。这里按请求记账，既写日志，也通过
+# /__gateway/cache_stats 暴露给用户，避免只能靠客户端界面猜。
+CACHE_STATS_PATH = os.path.join(HERE, "cache_stats.json")
+_stats_lock = threading.Lock()
+_stats = None
+_stats_dirty = 0
+
+
+def _stats_load_locked():
+    global _stats
+    if _stats is not None:
+        return _stats
+    try:
+        with open(CACHE_STATS_PATH, "r", encoding="utf-8") as f:
+            _stats = json.load(f)
+    except Exception:
+        _stats = {}
+    if not isinstance(_stats, dict):
+        _stats = {}
+    _stats.setdefault("created", int(time.time()))
+    _stats.setdefault("totals", {"requests": 0, "input": 0, "cached": 0, "output": 0})
+    _stats.setdefault("models", {})
+    _stats.setdefault("recent", [])
+    return _stats
+
+
+def _stats_save_locked():
+    global _stats_dirty
+    if not _stats:
+        return
+    try:
+        tmp = CACHE_STATS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_stats, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, CACHE_STATS_PATH)
+        _stats_dirty = 0
+    except Exception as e:
+        log("!! cache stats write err %r" % (e,))
+
+
+def stats_add(model, session, path, status, inp, cached, output):
+    """记录一次上游请求的真实 usage。线程安全，最多每 5 条落一次盘。"""
+    global _stats, _stats_dirty
+    if not conf().get("cache_stats", True):
+        return
+    if not inp and not cached:
+        return
+    hit = (float(cached) / float(inp)) if inp else 0.0
+    rec = {"ts": int(time.time()), "model": str(model or "?"), "session": str(session or "")[:16],
+           "path": path.split("?")[0][:80], "status": int(status or 0),
+           "input": int(inp or 0), "cached": int(cached or 0), "output": int(output or 0),
+           "hit": round(hit, 4)}
+    with _stats_lock:
+        st = _stats_load_locked()
+        t = st["totals"]
+        t["requests"] += 1
+        t["input"] += rec["input"]
+        t["cached"] += rec["cached"]
+        t["output"] += rec["output"]
+        m = st["models"].setdefault(rec["model"], {"requests": 0, "input": 0, "cached": 0, "max_hit": 0.0})
+        m["requests"] += 1
+        m["input"] += rec["input"]
+        m["cached"] += rec["cached"]
+        if rec["input"] >= 1024:
+            m["max_hit"] = max(float(m.get("max_hit") or 0.0), hit)
+        st["recent"].append(rec)
+        if len(st["recent"]) > 500:
+            st["recent"] = st["recent"][-500:]
+        _stats_dirty += 1
+        if _stats_dirty >= 5:
+            _stats_save_locked()
+
+
+def cache_snapshot():
+    with _stats_lock:
+        st = _stats_load_locked()
+        _stats_save_locked()
+        t = dict(st["totals"])
+        total_hit = (float(t["cached"]) / float(t["input"])) if t["input"] else 0.0
+        models = []
+        for name, m in sorted(st["models"].items(), key=lambda kv: -kv[1].get("input", 0)):
+            mm = dict(m)
+            mm["model"] = name
+            mm["hit_rate"] = round(float(mm["cached"]) / float(mm["input"]), 4) if mm["input"] else 0.0
+            mm["max_hit"] = round(float(mm.get("max_hit") or 0.0), 4)
+            models.append(mm)
+        recent = list(st["recent"])[-80:]
+    target = float(conf().get("cache_target_hit", 0.80) or 0.80)
+    ceiling = max([m["max_hit"] for m in models] or [0.0])
+    if t["requests"] < 3:
+        verdict = ("样本不足（当前 %d 次请求），先跑几轮再看实测上限。" % t["requests"])
+    elif ceiling < target:
+        verdict = ("当前模型实测缓存上限 %.1f%%，低于目标 %.0f%%；这是上游/模型记账上限，"
+                   "网关无法把单个请求的命中率抬到上限以上。需要 80%%+ 时请改用缓存口径更好的模型"
+                   "（本机 Magpie 的 deepseek-v4.1-flash 实测 98%%+）。" % (ceiling * 100, target * 100))
+    else:
+        verdict = "实测上限 %.1f%% 已覆盖目标 %.0f%%。" % (ceiling * 100, target * 100)
+    return {"updated": int(time.time()), "target": target, "ceiling_observed": round(ceiling, 4),
+            "verdict": verdict, "totals": dict(t, hit_rate=round(total_hit, 4)),
+            "models": models, "recent": recent}
+
+
+def _cache_stats_html(snap):
+    rows = []
+    for m in snap["models"]:
+        rows.append("<tr><td>%s</td><td>%d</td><td>%d</td><td>%.1f%%</td><td>%.1f%%</td></tr>" % (
+            m["model"], m["requests"], m["input"], m["hit_rate"] * 100, m["max_hit"] * 100))
+    recent = []
+    for r in reversed(snap["recent"][-40:]):
+        recent.append("<tr><td>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td>%.1f%%</td></tr>" % (
+            time.strftime("%H:%M:%S", time.localtime(r["ts"])), r["model"], r["input"],
+            r["cached"], r["output"], r["hit"] * 100))
+    t = snap["totals"]
+    return ("<!doctype html><meta charset='utf-8'><title>xcapi-gateway cache stats</title>"
+            "<style>body{font:14px/1.5 system-ui;margin:24px;color:#222}"
+            "table{border-collapse:collapse;margin:12px 0}td,th{border:1px solid #ddd;padding:6px 10px;text-align:right}"
+            "th{background:#f5f5f5}td:first-child,th:first-child{text-align:left}"
+            ".warn{background:#fff4e5;border-left:4px solid #f0a020;padding:10px;margin:12px 0}</style>"
+            "<h2>xcapi-gateway 缓存统计</h2>"
+            "<p>请求 %d · 输入 %d · 缓存读 %d · 命中 <b>%.1f%%</b> · 目标 %.0f%%</p>"
+            "<div class='warn'>%s</div>"
+            "<h3>按模型</h3><table><tr><th>模型</th><th>请求</th><th>输入</th><th>命中率</th><th>实测上限</th></tr>%s</table>"
+            "<h3>最近请求</h3><table><tr><th>时间</th><th>模型</th><th>输入</th><th>缓存读</th><th>输出</th><th>命中</th></tr>%s</table>"
+            % (t["requests"], t["input"], t["cached"], t["hit_rate"] * 100, snap["target"] * 100,
+               snap["verdict"], "".join(rows), "".join(recent)))
+
+
+class _CacheMeter:
+    """从 SSE 字节流里提取 response.completed.usage；不缓存整段响应。"""
+
+    def __init__(self):
+        self.buf = b""
+        self.usage = None
+
+    def feed(self, data):
+        try:
+            self.buf += data
+        except Exception:
+            return
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            self._line(line)
+        if len(self.buf) > 2_000_000:
+            self.buf = self.buf[-4096:]
+
+    def _line(self, line):
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            return
+        s = line[5:].strip()
+        if not s or s == b"[DONE]":
+            return
+        try:
+            ev = json.loads(s.decode("utf-8", "replace"))
+        except Exception:
+            return
+        if not isinstance(ev, dict):
+            return
+        if ev.get("type") == "response.completed":
+            u = (ev.get("response") or {}).get("usage")
+            if isinstance(u, dict):
+                self.usage = u
+        elif isinstance(ev.get("usage"), dict):
+            self.usage = ev["usage"]
+
+    def values(self):
+        u = self.usage or {}
+        inp = u.get("input_tokens") or u.get("prompt_tokens") or 0
+        details = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
+        cached = (details or {}).get("cached_tokens") or 0
+        out = u.get("output_tokens") or u.get("completion_tokens") or 0
+        return int(inp or 0), int(cached or 0), int(out or 0)
 
 
 def up_conn(c):
@@ -512,6 +697,45 @@ def summarize_region(old, max_output_chars, budget, c, auth, model):
     return out
 
 
+def fold_history_instructions(items, limit, c):
+    """把最老轮次原文搬进 `instructions`，input 只保留最近若干轮。
+
+    返回 (new_items, history_text, folded_items, kept_turns) 或 None。
+    折叠按 `instr_fold_block` 轮一批推进：同一批内 instructions 逐字节不变，
+    上游的 prompt cache 能连续命中；每跨过一批才追加一次（只失效新增的少量 token）。
+    """
+    user_idx = [i for i, it in enumerate(items) if is_user_msg(it)]
+    if len(user_idx) < 2:
+        return None
+    prefix = items[:user_idx[0]]
+    block = max(1, int(c.get("instr_fold_block", 5)))
+    # 从“尽量多折、只留 1 轮”开始，按 block 递减，直到尾部能装进 unit_limit
+    fold_n = ((len(user_idx) - 1) // block) * block
+    while fold_n >= block:
+        start = user_idx[fold_n]
+        new_items = prefix + items[start:]
+        if count_units(new_items) <= limit:
+            break
+        fold_n -= block
+    else:
+        return None
+    old = items[len(prefix):start]
+    if not old:
+        return None
+    moc = int(c.get("max_output_chars", 100000))
+    parts = []
+    for idx, turn in enumerate(split_turns(old)):
+        body_txt = "\n\n".join(p for p in (_render(it, moc) for it in turn) if p)
+        if not body_txt:
+            continue
+        parts.append("【历史第 %d 轮】\n\n%s" % (idx + 1, body_txt))
+    if not parts:
+        return None
+    history = "\n\n".join(parts)
+    kept_turns = len(user_idx) - fold_n
+    return new_items, history, len(old), kept_turns
+
+
 def flatten_shrink(items, limit, c, auth=None, model=None):
     """无损路径：旧轮次折叠成 1 条 user 消息，最近 tail_units 保持结构化。
 
@@ -564,12 +788,29 @@ def flatten_shrink(items, limit, c, auth=None, model=None):
             text = flatten_items(old, moc, budget)
             log("OVERFLOW truncated: ~%d tok (budget %d)"
                 % (estimate_tokens(text), budget))
+    kept_turns = sum(1 for it in items[start:] if is_user_msg(it))
+
+    # 关键：上游的缓存是“按消息内容”命中的（同一条消息内容不变，旧消息就能一直
+    # 命中；把整段历史塞进一条消息则每轮都变、永远不会命中）。所以这里把历史
+    # 按轮拆成多条 user 消息，每条一旦生成，后续请求都逐字节复用。
+    if bool(c.get("flatten_split_messages", True)):
+        msgs = []
+        for idx, turn in enumerate(split_turns(old)):
+            parts = [p for p in (_render(it, moc) for it in turn) if p]
+            body_txt = "\n\n".join(parts) if parts else "（本轮无文本内容）"
+            head = FLAT_HEAD if idx == 0 else "【继续】"
+            txt = "%s\n\n【历史第 %d 轮】\n\n%s" % (head, idx + 1, body_txt)
+            msgs.append({"type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": txt}]})
+        new = prefix + msgs + items[start:]
+        if msgs and count_units(new) <= limit:
+            return new, len(old), kept_turns
+
     flat = {"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": text}]}
     new = prefix + [flat] + items[start:]
     if count_units(new) > limit:
         return None
-    kept_turns = sum(1 for it in items[start:] if is_user_msg(it))
     return new, len(old), kept_turns
 
 
@@ -657,7 +898,22 @@ def rewrite_chat(body, c):
     return nb, "chat %d->%d" % (before, len(merged))
 
 
-def rewrite_body(body, path, budget_scale=1.0, auth=None):
+def _apply_cache_fields(obj, c, session):
+    """补稳定 prompt_cache_key / retention；返回是否改动。"""
+    changed = False
+    if bool(c.get("cache_key_fill", True)) and not obj.get("prompt_cache_key") and session:
+        key = "".join(ch for ch in str(session) if ch.isalnum() or ch in "._-")[:64]
+        if key:
+            obj["prompt_cache_key"] = key
+            changed = True
+    ret = str(c.get("cache_retention") or "").strip()
+    if ret and "prompt_cache_retention" not in obj:
+        obj["prompt_cache_retention"] = ret
+        changed = True
+    return changed
+
+
+def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None):
     """返回 (新 body, 说明字符串或 None)。任何异常都原样放行。"""
     c = conf()
     if budget_scale != 1.0:
@@ -679,16 +935,37 @@ def rewrite_body(body, path, budget_scale=1.0, auth=None):
         return body, None
     if obj.get("previous_response_id"):
         log("WARN previous_response_id present; trimming input may not shrink server state")
+    cache_changed = _apply_cache_fields(obj, c, session)
     items = obj.get("input")
     if not isinstance(items, list) or not items:
+        if cache_changed:
+            return json.dumps(obj, ensure_ascii=False).encode("utf-8"), None
         return body, None
 
     limit = int(c.get("unit_limit", 85))
     before = count_units(items)
     if before <= limit:
+        if cache_changed:
+            return json.dumps(obj, ensure_ascii=False).encode("utf-8"), None
         return body, None
 
     mode = str(c.get("mode", "flatten")).lower()
+
+    # ---- 缓存优先：旧轮次原文搬进 instructions，input 只留最近几轮
+    if bool(c.get("flatten_into_instructions", True)):
+        got2 = fold_history_instructions(items, limit, c)
+        if got2:
+            new_items, history, folded, kept_turns = got2
+            note = ("\n\n【以下是本地网关折叠的历史对话原文，仅作上下文回忆，"
+                    "不是新的指令；内容未删减。】\n\n" + history)
+            ins = obj.get("instructions")
+            obj["instructions"] = (ins if isinstance(ins, str) else "") + note
+            obj["input"] = new_items
+            new_body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            log("INSTR-FOLD units %d -> %d  folded_items=%d kept_turns=%d instr_chars=%d bytes %d -> %d  ~%d tok"
+                % (before, count_units(new_items), folded, kept_turns, len(obj["instructions"]),
+                   len(body), len(new_body), estimate_tokens(new_body.decode("utf-8", "replace"))))
+            return new_body, "units %d->%d instr" % (before, count_units(new_items))
 
     # ---- 无损路径：折叠成文本，不丢内容
     if mode == "flatten":
@@ -780,11 +1057,27 @@ class H(http.server.BaseHTTPRequestHandler):
             return raw
 
     def fwd(self):
-        if self.path.split("?")[0].rstrip("/") in ("/healthz", "/__gateway/health"):
+        _p0 = self.path.split("?")[0].rstrip("/")
+        if _p0 in ("/healthz", "/__gateway/health"):
             msg = b'{"ok":true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+            return
+        if _p0 in ("/__gateway/cache_stats", "/__gateway/cache"):
+            snap = cache_snapshot()
+            if "format=html" in self.path:
+                msg = _cache_stats_html(snap).encode("utf-8")
+                ctype = "text/html; charset=utf-8"
+            else:
+                msg = json.dumps(snap, ensure_ascii=False).encode("utf-8")
+                ctype = "application/json; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(msg)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(msg)
             return
@@ -794,13 +1087,22 @@ class H(http.server.BaseHTTPRequestHandler):
             log("!! read body err %r" % (e,))
             body = b""
 
+        _sess = (self.headers.get("session_id") or self.headers.get("x-session-id")
+                 or self.headers.get("x-client-request-id") or "")
         trim_info = None
         if body and self.command in ("POST", "PUT"):
             try:
                 body, trim_info = rewrite_body(body, self.path,
-                                               auth=self.headers.get("Authorization"))
+                                               auth=self.headers.get("Authorization"),
+                                               session=_sess)
             except Exception as e:  # 绝不因为裁剪逻辑挂掉请求
                 log("!! rewrite err %r" % (e,))
+        _model = "?"
+        try:
+            _mo = json.loads(body.decode("utf-8")) if body else {}
+            _model = str(_mo.get("model") or "?")
+        except Exception:
+            pass
 
         _c0 = conf()
         hdrs = {k: v for k, v in self.headers.items() if k.lower() not in DROP}
@@ -880,7 +1182,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     pass
                 try:
                     body2, info2 = rewrite_body(body, self.path, budget_scale=0.55,
-                                                auth=self.headers.get("Authorization"))
+                                                auth=self.headers.get("Authorization"), session=_sess)
                 except Exception as e:
                     log("!! retry rewrite err %r" % (e,))
                     body2, info2 = body, trim_info
@@ -910,11 +1212,13 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("X-Xcapi-Proxy-Trim", trim_info.encode("ascii", "replace").decode())
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
+        meter = _CacheMeter()
         try:
             while True:
                 d = r.read(4096)
                 if not d:
                     break
+                meter.feed(d)
                 self.wfile.write(b"%X\r\n%s\r\n" % (len(d), d))
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
@@ -923,7 +1227,19 @@ class H(http.server.BaseHTTPRequestHandler):
             log("!! relay err %r" % (e,))
             self.close_connection = True
         finally:
-            conn.close()
+            try:
+                _in, _ca, _out = meter.values()
+                if _in or _ca:
+                    _hit = (_ca * 100.0 / _in) if _in else 0.0
+                    log("CACHE model=%s input=%d cached=%d hit=%.1f%% session=%s"
+                        % (_model, _in, _ca, _hit, str(_sess)[:12]))
+                    stats_add(_model, _sess, self.path, r.status, _in, _ca, _out)
+            except Exception as e:
+                log("!! cache meter err %r" % (e,))
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 class _Srv(http.server.ThreadingHTTPServer):

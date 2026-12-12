@@ -30,7 +30,22 @@ dsh plugin --profile desktop add github:jayceng168/learngit
 拉起 `127.0.0.1:3455`、给 Codex 补 provider、把 Magpie 的 `base` 指过来。
 缺什么补什么，已经对了就不动，不覆盖手改的 `gateway_config.json`。
 
-也可以在 **插件 → 添加插件** 里直接选本仓库目录。
+同时自动做两处 DSH 适配：
+
+- 给所有指向本网关的 DSH provider 补 `streamIdleTimeoutMs: 1800000`。默认值是 300 秒，长推理/长工具链会报
+  `pi-ai stream idle timeout after 300000ms`；插件启动时会同时写配置文件并热更新当前 `llm-pi-ai` 设置，
+  `install.ps1 -Dsh` 也会在 DSH 启动前写入，保证第一次启动就生效。
+- 在每个 agent 创建时给 `write` / `edit` / `apply_patch` / `pwsh` / `bash` 加参数清洗：模型偶尔会带空
+  `justification`（或只带 justification 不带 sandbox_permissions），工具会直接报
+  `invalid justification: expected a non-empty sentence`。清洗后按默认（不提权）策略执行，不再中断。
+
+也可以直接装本地目录（当前开发目录）：
+
+```
+dsh plugin --profile web add D:\my-projects\xcapi-gateway
+```
+
+或在 **插件 → 添加插件** 里直接选本仓库目录。
 
 ### 没有 DSH 的机器
 
@@ -45,7 +60,10 @@ gateway\uninstall.cmd    # 还原
 powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All
 powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -Dsh | -Codex | -Magpie
 powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All -DryRun    # 只看会改什么
+powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All -Restart   # 升级代码后强制重启网关
 ```
+
+不带 `-Restart` 时，已经健康的网关不会被中断（保护正在工作的会话）；升级代码后需要重启时再加这个开关。
 
 ## 仓库结构
 
@@ -69,16 +87,18 @@ DSH / Codex / Magpie
         ▼
   xcapi-gateway  127.0.0.1:3455
         │  ① UA 伪装成 codex_cli_rs/0.50.0（星匣只认这个 UA）
-        │  ② 轮次折叠：把老对话原样渲染成文本，塞进 1 条消息（不丢内容）
+        │  ② 轮次折叠：把老对话原样渲染成文本搬进 instructions（不丢内容）
         │  ③ 超上下文预算时才摘要 / 截断（可配）
         │  ④ 429/5xx/524/连接重置 自动重试（指数退避）
+        │  ⑤ DSH provider 自动补 streamIdleTimeoutMs（默认 300s -> 1800s）
+        │  ⑥ DSH agent 工具参数清洗（空 justification 不再报错）
         ▼
   api.xingchiapi.com
 ```
 
 | 情况 | 处理 | 是否有信息损失 |
 |---|---|---|
-| 单元数 > `unit_limit` | **折叠**：老轮次整段渲染成文本，最近 `tail_units` 保持结构化 | 无 |
+| 单元数 > `unit_limit` | **折叠**：旧轮次按批搬进 `instructions`（`flatten_into_instructions`），`input` 只留最近几轮；失败时退回按轮拆分 user 消息 | 无 |
 | 折叠后仍超上下文预算 | 按窗口**摘要**（调模型压缩，带缓存） | 有，但保留要点 |
 | 摘要失败 | 退回截断，并标注省略了多少 | 有 |
 
@@ -92,6 +112,41 @@ DSH / Codex / Magpie
 - 真实流量连续 26 次折叠，0 次 400。
 - 重试路径桩测：`503 ×2 → 200`，2.0 秒。
 - 摘要路径：7628 token 的早期段落压到 697 token，关键标记保留。
+
+## 缓存（命中率）
+
+### 实测到的事实
+
+- **单个请求的缓存命中上限是 `cached_tokens / input_tokens ≈ 2/3`（约 67%）**。10K、16K、59K token 的 prompt，在 xingchiapi 和 Magpie 上都是这个比例；换 key、换服务商、加 `prompt_cache_retention: 24h`、复用连接、加 `cache_control`、回声 `X-Codex-Turn-State` 都改变不了。
+- 更精确的实测：上游**只缓存 `instructions` / system 前缀**，且只记其中约 2/3；`input` 里的 user/assistant 消息**完全不参与缓存**。
+  - 5 条 user 消息 → 6 条 → 10 条，`cached_tokens` 始终只有 2,786（系统提示），新增消息 0 命中；
+  - 8.8K 字符的 `instructions`，第二次请求命中 4,004 / 6,045 = 66.2%；`instructions` 末尾追加 5 字符后仍命中 3,917 = 64.7%（只失效新增的 ~87 token）。
+  - 因此「按轮拆成多条 user 消息」(`flatten_split_messages`) **并不能提升缓存**；45→46 轮的实测只有 11.6%–11.8%。
+- 正确的做法是 **`flatten_into_instructions: true`**：把旧轮次原文按批搬进 `instructions`（系统提示前缀），`input` 只保留最近几轮。`instructions` 每 `instr_fold_block`（默认 5）轮才追加一批，批内逐字节不变，缓存可持续命中；实测 45–100 轮在 **41%–66%**（冷热混合，冷启动首 1–2 次 0%），明显高于旧方案的 11%；100 轮（200 个单元，已超上游 100）实测仍返回 200。
+- 想达到 80%+：**GPT-6.1 Sol 这个模型本身做不到**（67% 是模型/上游记账上限，换哪个网关都一样）。需要 80%+ 时只能用缓存口径更好的模型（例如 `deepseek-v4.1-flash` 实测 98%+），这不是网关能改的。
+
+### 看真实命中率
+
+网关按每个请求上游返回的 `usage` 记账（不是估算），汇总在：
+
+```text
+http://127.0.0.1:3455/__gateway/cache_stats          # JSON
+http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
+```
+
+返回里包括：总请求/输入/缓存读/命中率、按模型的命中率与**实测上限**（`max_hit`），以及最近 500 条请求。目标值由 `cache_target_hit` 配置（默认 0.8）；当实测上限低于目标时，`verdict` 会明确说明这是上游/模型上限，避免把不可达目标误当成网关问题。
+
+相关配置（`gateway_config.json`）：
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `cache_stats` | `true` | 是否记录并暴露缓存统计 |
+| `cache_target_hit` | `0.8` | 目标命中率，仅用于判定/展示 |
+| `flatten_into_instructions` | `true` | 折叠时把旧轮次原文搬进 `instructions`，input 只留最近几轮（缓存关键） |
+| `instr_fold_block` | `5` | 每 5 轮才向 instructions 追加一批；批内逐字节不变，保证缓存连续命中 |
+| `flatten_split_messages` | `true` | 旧方案的按轮拆分（仅在 instructions 折叠失败时兜底） |
+| `cache_key_fill` | `true` | 请求没带 `prompt_cache_key` 时，用 `session_id` 补一个稳定值 |
+| `cache_retention` | `""` | 非空时给请求补 `prompt_cache_retention`（如 `24h`） |
 
 ## 限制（如实说明）
 

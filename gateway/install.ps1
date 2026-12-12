@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   xcapi-gateway installer
   -----------------------
@@ -25,6 +25,7 @@ param(
   [string]$Upstream = "https://api.xingchiapi.com/v1",
   [int]$Port = 3455,
   [string]$Dest = "$env:LOCALAPPDATA\xcapi-gateway",
+  [switch]$Restart,
   [switch]$DryRun
 )
 
@@ -47,7 +48,61 @@ function Backup($path) {
   }
 }
 
+function Write-Utf8($path, $text) {
+  [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function GatewayUrl { "http://127.0.0.1:$Port/v1" }
+
+# DSH's pi-ai provider defaults to a 300 s stream idle timeout. Long reasoning
+# turns can exceed that and fail with "pi-ai stream idle timeout after 300000ms".
+# Raise it for every provider whose baseURL points at this gateway.
+function Set-StreamIdleTimeout($path) {
+  if (-not (Test-Path $path)) { return 0 }
+  $lines = @(Get-Content $path)
+  $out = New-Object System.Collections.Generic.List[string]
+  $changed = 0
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    $line = $lines[$i]
+    $out.Add($line)
+    if ($line -notmatch '^(\s*)baseURL:\s*["'']?http://127\.0\.0\.1:(\d+)/v1["'']?\s*$') { continue }
+    if ([int]$Matches[2] -ne $Port) { continue }
+    $indent = $Matches[1]
+    $found = -1
+    for ($j = $i + 1; $j -lt $lines.Count; $j++) {
+      $next = $lines[$j]
+      if (-not $next.Trim()) { continue }
+      $ind = ($next -replace '^(\s*).*$', '$1').Length
+      if ($ind -lt $indent.Length) { break }
+      if ($ind -eq $indent.Length) {
+        if ($next -match '^\s*([A-Za-z0-9_.-]+)\s*:') {
+          if ($Matches[1] -eq 'streamIdleTimeoutMs') { $found = $j; break }
+          # `models` is a list, not the end of the provider block: keep
+          # looking for a streamIdleTimeoutMs declared after it.
+          if ($Matches[1] -ne 'models') { break }
+        }
+      }
+    }
+    if ($found -ge 0) {
+      if ($lines[$found] -notmatch '^\s*streamIdleTimeoutMs\s*:\s*(\d+)\s*$' -or [int]$Matches[1] -lt 1800000) {
+        $lines[$found] = "$indent" + "streamIdleTimeoutMs: 1800000"
+        $changed++
+      }
+    } else {
+      $out.Add("$indent" + "streamIdleTimeoutMs: 1800000")
+      $changed++
+    }
+  }
+  if ($changed -gt 0) {
+    if ($DryRun) { Say "   would set streamIdleTimeoutMs: 1800000 in $path" }
+    else {
+      Backup $path
+      Set-Content -Path $path -Value $out -Encoding UTF8
+      Ok "$path : streamIdleTimeoutMs -> 1800000 ($changed)"
+    }
+  }
+  return $changed
+}
 
 if (-not ($Dsh -or $Codex -or $Magpie)) { $All = $true }
 if ($All) { $Dsh = $true; $Codex = $true; $Magpie = $true }
@@ -78,7 +133,7 @@ if (-not $DryRun) {
     $cfg.up_host   = $UpHost
     $cfg.up_port   = $UpPort
     $cfg.listen_port = $Port
-    $cfg | ConvertTo-Json -Depth 8 | Set-Content $cfgPath -Encoding UTF8
+    Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 8)
     Ok "gateway_config.json (updated upstream/port, other settings kept)"
   } else {
     $cfg = Get-Content (Join-Path $Here "gateway_config.json") -Raw | ConvertFrom-Json
@@ -86,7 +141,7 @@ if (-not $DryRun) {
     $cfg.up_host   = $UpHost
     $cfg.up_port   = $UpPort
     $cfg.listen_port = $Port
-    $cfg | ConvertTo-Json -Depth 8 | Set-Content $cfgPath -Encoding UTF8
+    Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 8)
     Ok "gateway_config.json"
   }
 } else { Skip "copy gateway.py / run.py / manage.ps1 / gateway_config.json -> $Dest" }
@@ -133,15 +188,17 @@ else {
         }
       }
     }
-    if ($changed -eq 0) { Skip "$($f.FullName): nothing to patch" }
-    elseif ($DryRun) { Say "   would patch $changed line(s) in $($f.FullName)" }
+    if ($changed -eq 0) { Skip "$($f.FullName): baseURL already gateway" }
+    elseif ($DryRun) { Say "   would patch $changed baseURL line(s) in $($f.FullName)" }
     else {
       Backup $f.FullName
       Set-Content -Path $f.FullName -Value $lines -Encoding UTF8
       Ok "$($f.FullName): $changed provider(s) -> $(GatewayUrl)"
     }
+    Set-StreamIdleTimeout $f.FullName | Out-Null
   }
-  Warn "DSH must be restarted (or the profile reloaded) for the new baseURL to take effect."
+  Set-StreamIdleTimeout "$env:USERPROFILE\.dsh\settings.yaml" | Out-Null
+  Warn "DSH must be restarted (or the profile reloaded) for the new baseURL / stream timeout to take effect."
 }
 
 # ---------------------------------------------------------------- 4. Codex CLI
@@ -219,6 +276,16 @@ if ($DryRun) { Skip "start" }
 else {
   $alive = $false
   try { $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2 -UseBasicParsing; if ($r.Content -match '"ok"\s*:\s*true') { $alive = $true } } catch { $alive = $false }
+  if ($alive -and $Restart) {
+    $owners = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique
+    foreach ($ownerPid in $owners) {
+      if ($ownerPid -and $ownerPid -ne 0) {
+        try { Stop-Process -Id $ownerPid -Force -ErrorAction Stop; Ok "stopped gateway pid=$ownerPid (restart)" } catch { Warn "could not stop pid=$ownerPid" }
+      }
+    }
+    Start-Sleep -Milliseconds 500
+    $alive = $false
+  }
   if ($alive) { Ok "already running on port $Port" }
   else {
     # migrate: if an older proxy of ours holds the port, stop it first

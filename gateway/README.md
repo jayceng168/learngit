@@ -27,7 +27,7 @@ DSH / Codex / Magpie
 
 | 情况 | 处理 | 是否有信息损失 |
 |---|---|---|
-| assistant 消息数 + 工具调用数 > `unit_limit` | **折叠**：老轮次整段渲染成文本，放进 1 条 user/system 消息，最近 `tail_units` 保持结构化 | 无 |
+| assistant 消息数 + 工具调用数 > `unit_limit` | **折叠**：老轮次整段渲染成文本，塞进 `instructions` 前缀（每 `instr_fold_block` 轮一个稳定块，缓存块内前缀），`input` 只保留最近 `tail_units` 轮 | 无 |
 | 折叠后仍超上下文预算 | 按窗口**摘要**（调模型压缩，带缓存） | 有，但保留要点 |
 | 摘要失败 | 才退回截断，并明确标注省略了多少 | 有 |
 
@@ -43,10 +43,10 @@ DSH / Codex / Magpie
 **A. 作为 DSH 插件装（推荐，有 DSH 的机器）**
 
 `dsh-xcapi-gateway` 是一个标准 DSH bundle：在 **插件 → 添加插件** 里选目录
-`D:\my-projects\Test-Pro\dsh-xcapi-gateway`，或：
+`D:\my-projects\xcapi-gateway`，或：
 
 ```
-plugin_manager(action: "install_bundle", target: "D:\\my-projects\\Test-Pro\\dsh-xcapi-gateway")
+plugin_manager(action: "install_bundle", target: "D:\\my-projects\\xcapi-gateway")
 ```
 
 装完插件在每次启动时自己完成：把网关装到 `%LOCALAPPDATA%\xcapi-gateway`、拉起
@@ -110,6 +110,8 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1
 | `mode` | `flatten` | `flatten`=折叠成文本（无损）；`drop`=丢中间轮次（有损） |
 | `unit_limit` | `85` | 触发折叠的轮次阈值（上游硬线是 100） |
 | `tail_units` | `40` | 保留多少轮「结构化」的最近对话 |
+| `flatten_into_instructions` | `true` | 折叠进 `instructions` 前缀（缓存命中更高）；`false` 退回旧的结构化 user 消息折叠 |
+| `instr_fold_block` | `5` | 每多少轮旧历史合成一个稳定指令块（块内前缀不变，缓存才命中） |
 | `max_prompt_tokens` | `900000` | 请求预算；超了才摘要/截断 |
 | `reserve_output_tokens` | `40000` | 给回复预留的 token |
 | `overflow_mode` | `summarize` | 超预算时先摘要；设 `truncate` 直接截断 |

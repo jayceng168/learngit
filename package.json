@@ -1,8 +1,8 @@
 {
   "name": "dsh-xcapi-gateway",
-  "version": "1.0.1",
+  "version": "1.2.1",
   "type": "module",
-  "description": "Keeps long DSH / Codex / Magpie sessions alive under upstream turn limits by folding oversized request bodies before they leave the machine.",
+  "description": "Keeps long DSH / Codex / Magpie sessions alive under upstream turn limits, and makes historical messages cache-hit friendly so repeated prompts cost less.",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",

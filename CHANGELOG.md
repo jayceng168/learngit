@@ -5,6 +5,44 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-12
+
+DSH 兼容性修复：把两类高频中断在插件层消化掉。
+
+### Added
+
+- **DSH provider 自动补 `streamIdleTimeoutMs`**：插件启动时扫描 `~/.dsh/settings.yaml` 和
+  `~/.dsh/profiles/*/cordis.patch.yml`，把指向 `127.0.0.1:3455` 的 provider 的 `streamIdleTimeoutMs`
+  提升到 1800000（30 分钟），并通过 `settings.update('llm-pi-ai', ...)` 热更新当前进程。
+  修复长推理时报 `pi-ai stream idle timeout after 300000ms`。
+  `install.ps1 -Dsh` 也会执行同样的补丁，保证在 DSH 启动前生效。
+- **agent 工具参数清洗**：每个 agent 创建时给 `write` / `edit` / `apply_patch` / `pwsh` / `bash`
+  注册 scoped wrapper。模型若带空 `justification`（或只带 justification 不带 `sandbox_permissions`），
+  自动删掉这组参数，按默认不提权策略执行，不再报 `invalid justification: expected a non-empty sentence`。
+
+## [1.2.0] - 2026-12-12
+
+缓存命中率专项：把历史对话搬进 `instructions` 前缀，并给出可核对的缓存统计。
+
+### Added
+
+- **`flatten_into_instructions`**（默认 `true`）：折叠时把老轮次原文按批搬进 `instructions`，
+  `input` 只保留最近几轮。`instr_fold_block`（默认 5）轮才追加一批，批内指令逐字节不变，缓存可跨请求命中。
+  旧的结构化 user 消息折叠保留为兜底（`flatten_split_messages`）。
+- **`GET /__gateway/cache_stats`**：JSON 统计；加 `?format=html` 是网页。记录总请求/输入/缓存读/命中率、
+  按模型命中率与实测上限 `ceiling_observed`，以及最近 500 条请求。
+- **`install.ps1 -Restart`**：升级 gateway.py 后强制重启已运行的网关；不带时保护正在工作的会话不被中断。
+
+### Fixed
+
+- 上游 `cached_tokens` 的实测口径写清楚：单个请求的上限是 `input × 2/3`（约 67%），且**只缓存
+  `instructions` / system 前缀**，`input` 里的 user/assistant 消息完全不参与缓存。按轮拆 user 消息的旧方案实测只有 11.6%–11.8%。
+  新方案 45–100 轮实测 41%–65.8%（冷热混合；100 轮 200 单元已超过上游 100 上限并成功发出）。80%+ 在 `gpt-6.1-sol` 上不可达，不是网关问题。
+
+### Changed
+
+- 插件启动时若检测到 `gateway.py` 被更新，会停掉旧进程再拉起新进程，避免升级后仍跑旧代码。
+
 ## [1.0.1] - 2026-12-11
 
 为提交到 [dsh-plugin.org](https://dsh-plugin.org/) 插件市场做的结构适配。功能没变。

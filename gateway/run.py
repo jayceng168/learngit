@@ -21,7 +21,7 @@ CONF = os.environ.get("XCAPI_GATEWAY_CONFIG") or os.path.join(HERE, "gateway_con
 
 def listen_port():
     try:
-        with open(CONF, encoding="utf-8") as f:
+        with open(CONF, encoding="utf-8-sig") as f:
             return int((json.load(f) or {}).get("listen_port") or 3455)
     except Exception:
         return int(os.environ.get("XCAPI_GATEWAY_PORT", "3455"))
