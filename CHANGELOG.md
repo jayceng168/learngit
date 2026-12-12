@@ -3,7 +3,26 @@
 本项目的所有重要变更都记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.3.1] - 2026-12-12
+
+### Fixed
+
+- `magpie_discover.py` 不再只信任 `~/.config/magpie/gateway.json` 里记录的地址：即使 PID 还活着，
+  也会校验该端口确实由 Magpie 进程在监听；端口已变但文件未更新时回退到实时监听端口。
+- `magpie_bridge.ps1` 重复部署时保留 `known_magpie_ports` / `known_bridge_ports`，
+  `index.js` 的周期重写也会读取历史端口，Magpie 换端口后所有客户端配置仍能被改到当前桥接地址。
+
+### Changed
+
+- **Magpie 端口不再写死**：`gateway/magpie_discover.py` 在运行时从
+  `~/.config/magpie/gateway.json` 发现 Magpie 监听地址，文件缺失或 PID 过期时回退到
+  Magpie 进程的实时监听端口；桥接端口首次从空闲回环端口中选择并持久化到
+  `bridge_state.json`。
+- `config_watch.py` 会跟随 Magpie 端口变化，动态更新桥接 `gateway_config.json` 和所有
+  客户端配置，并把旧端口记入历史列表；同时把直接写 `https://api.xingchiapi.com` 的
+  客户端配置改到主网关。
+- `index.js` / `magpie_bridge.ps1` / `install.ps1` 移除 `3425`/`3457` 固定端口默认值，
+  改为运行时发现。
 
 ## [1.3.0] - 2026-12-12
 

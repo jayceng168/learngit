@@ -15,17 +15,20 @@
 
 1. 主网关程序被复制到 `%LOCALAPPDATA%\xcapi-gateway`，Magpie 桥接到
    `%LOCALAPPDATA%\xcapi-gateway-magpie`（首次安装时）。
-2. 主网关拉起并监听 `127.0.0.1:3455`（xingchiapi 上游）；Magpie 桥监听
-   `127.0.0.1:3457`，上游是 Magpie 本机 `127.0.0.1:3425`。
+2. 主网关拉起并监听 `127.0.0.1:3455`（xingchiapi 上游）；Magpie 桥监听一个运行时选定的
+   空闲回环端口，上游从 `~/.config/magpie/gateway.json` 发现（文件缺失或 PID 过期时，
+   退回到 Magpie 进程的实时监听端口）。
 3. 检测到 `~/.codex/config.toml` 就追加 `[model_providers.xcapi-gateway]`
    这一段（**不**改你当前的 `model_provider`，切不切由你决定）。
 4. 检测到 `~/.cache/magpie/models/*.json` 且上游仍直连星匣，就把 `base`
    改到主网关（Magpie 是路由层，这是它的接入点）。
 5. 所有被改过的文件都留一份 `*.bak-gw`。
 
-插件会在启动时及每 5 秒把 DSH / Codex 里指向 `127.0.0.1:3425` 的 `baseURL`
-改到 `127.0.0.1:3457`；独立进程 `config_watch.py` 也会每 3 秒做同样的事，
-所以 Magpie 周期性重写配置不会把请求漏回直连。
+插件会在启动时及每 5 秒把 DSH / Codex 等客户端里指向 Magpie 旧地址的 `baseURL`
+改到当前桥接地址；独立进程 `config_watch.py` 也会每 3 秒做同样的事。Magpie 换端口时，
+watcher 会更新 `bridge_state.json`、桥接的 `gateway_config.json` 和所有已知客户端配置，
+并把旧端口记入历史列表，避免旧配置被漏掉。直接写 `https://api.xingchiapi.com` 的
+客户端配置会改到主网关。
 
 ## 三条处理路径
 
@@ -43,7 +46,7 @@
 - 只保护**走网关**的流量。直连 `api.xingchiapi.com` 的客户端照旧撞墙。
 - 折叠后老的工具调用是文本形态，内容完整但结构化语义弱化。
 - 流已经开始后再中断，无法重试（只能靠客户端重发）。
-- Magpie 会周期性重写自己的配置，被改回时重跑一次 `install.ps1 -Magpie`。
+- Magpie 会周期性重写自己的配置；`config_watch.py` 每 3 秒自动修回，并跟随 Magpie 端口变化，不再需要手工重跑。
 
 ## 排查
 

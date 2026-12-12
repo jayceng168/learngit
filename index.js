@@ -12,6 +12,7 @@
 import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -21,9 +22,7 @@ const HOME = os.homedir()
 const LOCAL = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local')
 const PAYLOAD = path.join(HERE, 'gateway')
 const FILES = ['gateway.py', 'run.py', 'gateway_config.json']
-const BRIDGE_FILES = ['gateway.py', 'run.py', 'config_watch.py']
-const DEFAULT_MAGPIE_PORT = 3457
-const DEFAULT_MAGPIE_UPSTREAM = 'http://127.0.0.1:3425'
+const BRIDGE_FILES = ['gateway.py', 'run.py', 'config_watch.py', 'magpie_discover.py']
 const STREAM_TIMEOUT_MIN_MS = 30 * 60 * 1000
 const ESCALATION_TOOLS = ['write', 'edit', 'apply_patch', 'pwsh', 'bash']
 
@@ -169,7 +168,7 @@ function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null }
 }
 
-// The local Magpie endpoint (3425) is a different upstream from xingchiapi.
+// Magpie's local endpoint is a different upstream from xingchiapi.
 // A second gateway instance in front of it keeps those models under the same
 // turn limit, so DSH / Codex / Magpie all go through one protection layer.
 function ensureBridgeFiles(dest, port, upstream, log = () => {}) {
@@ -190,37 +189,80 @@ function ensureBridgeFiles(dest, port, upstream, log = () => {}) {
     }
   }
   const cfgPath = path.join(dest, 'gateway_config.json')
-  if (!fs.existsSync(cfgPath)) {
-    const base = readJson(path.join(PAYLOAD, 'gateway_config.json')) || {}
-    try {
-      const u = new URL(upstream)
-      base.listen_port = port
-      base.up_scheme = u.protocol.replace(':', '')
-      base.up_host = u.hostname
-      base.up_port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
-      fs.writeFileSync(cfgPath, JSON.stringify(base, null, 2))
-      copied.push('gateway_config.json')
-    } catch (e) {
-      log(`magpie bridge config: ${e && e.message ? e.message : e}`)
-    }
+  const base = readJson(cfgPath) || readJson(path.join(PAYLOAD, 'gateway_config.json')) || {}
+  try {
+    const u = new URL(upstream)
+    base.listen_port = port
+    base.up_scheme = u.protocol.replace(':', '')
+    base.up_host = u.hostname
+    base.up_port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
+    fs.writeFileSync(cfgPath, JSON.stringify(base, null, 2))
+    if (!copied.includes('gateway_config.json')) copied.push('gateway_config.json')
+  } catch (e) {
+    log(`magpie bridge config: ${e && e.message ? e.message : e}`)
   }
   return copied
 }
 
-// DSH and Magpie periodically rewrite provider files back to 127.0.0.1:3425.
-// Rewrite the base host everywhere it appears; the watcher repeats this while
-// the clients are running, and this pass makes it correct immediately.
-function rewriteLocalMagpieUrls(file, port, log = () => {}) {
+// Discover Magpie's current listener at runtime.  gateway.json is authoritative;
+// a missing file means no bridge is started rather than falling back to a stale
+// fixed port.
+function discoverMagpieUpstream() {
+  const doc = readJson(path.join(HOME, '.config', 'magpie', 'gateway.json'))
+  const addr = doc && doc.addr
+  if (!addr) return null
+  let text = String(addr).trim()
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = 'http://' + text
+  try {
+    const u = new URL(text)
+    if (!u.port) return null
+    let host = u.hostname
+    if (!host || host === '0.0.0.0' || host === '::') host = '127.0.0.1'
+    return {
+      upstream: `http://${host}:${u.port}`,
+      port: Number(u.port),
+      host,
+      scheme: u.protocol.replace(':', '') || 'http'
+    }
+  } catch { return null }
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+// DSH, Magpie and the other agent clients periodically rewrite provider files
+// back to Magpie's current port.  Rewrite every known local base URL; the
+// watcher repeats this while the clients are running, and this pass makes it
+// correct immediately.
+function rewriteLocalMagpieUrls(file, oldPort, port, log = () => {}) {
   let text
   try { text = fs.readFileSync(file, 'utf8') } catch { return 0 }
-  const old = 'http://127.0.0.1:3425'
+  if (!oldPort || !port || Number(oldPort) === Number(port)) return 0
+  const olds = [
+    `http://127.0.0.1:${oldPort}`,
+    `http://localhost:${oldPort}`
+  ]
   const next = `http://127.0.0.1:${port}`
-  if (!text.includes(old)) return 0
+  let updated = text
+  let count = 0
+  for (const old of olds) {
+    const hits = updated.split(old).length - 1
+    if (hits > 0) { updated = updated.split(old).join(next); count += hits }
+  }
+  if (!count) return 0
   try {
     const bak = file + '.bak-gw'
     if (!fs.existsSync(bak)) fs.writeFileSync(bak, text)
-    fs.writeFileSync(file, text.split(old).join(next))
-    log(`magpie route: ${file} -> ${next}`)
+    fs.writeFileSync(file, updated)
+    log(`magpie route: ${file} -> ${next} (${count})`)
     return 1
   } catch (e) {
     log(`magpie route ${file}: ${e && e.message ? e.message : e}`)
@@ -228,10 +270,27 @@ function rewriteLocalMagpieUrls(file, port, log = () => {}) {
   }
 }
 
-function wireLocalMagpieRoutes(port, log = () => {}) {
+function readKnownMagpiePorts(dest) {
+  try {
+    const state = readJson(path.join(dest, 'bridge_state.json')) || {}
+    return Array.isArray(state.known_magpie_ports) ? state.known_magpie_ports : []
+  } catch { return [] }
+}
+
+function wireLocalMagpieRoutes(port, magpiePort, log = () => {}, extraOldPorts = []) {
   const files = [
     path.join(HOME, '.dsh', 'settings.yaml'),
-    path.join(HOME, '.codex', 'config.toml')
+    path.join(HOME, '.dsh', 'cordis.patch.yml'),
+    path.join(HOME, '.codex', 'config.toml'),
+    path.join(HOME, '.claude', 'settings.json'),
+    path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'),
+    path.join(HOME, '.antigravity', 'settings.json'),
+    path.join(HOME, '.config', 'opencode', 'opencode.json'),
+    path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Code', 'User', 'settings.json'),
+    path.join(HOME, '.qoder-cn', 'settings.json'),
+    path.join(HOME, '.workbuddy', 'models.json'),
+    path.join(HOME, '.workbuddy-ai', 'models.json'),
+    path.join(HOME, '.codebuddy', 'models.json')
   ]
   try {
     const profiles = path.join(HOME, '.dsh', 'profiles')
@@ -239,8 +298,18 @@ function wireLocalMagpieRoutes(port, log = () => {}) {
       files.push(path.join(profiles, name, 'cordis.patch.yml'))
     }
   } catch { /* no profiles */ }
+  try {
+    const models = path.join(HOME, '.cache', 'magpie', 'models')
+    for (const name of fs.readdirSync(models)) {
+      if (name.endsWith('.json')) files.push(path.join(models, name))
+    }
+  } catch { /* no models */ }
   let changed = 0
-  for (const file of files) changed += rewriteLocalMagpieUrls(file, port, log)
+  const oldPorts = new Set([Number(magpiePort), ...extraOldPorts.map(Number)])
+  for (const oldPort of oldPorts) {
+    if (!oldPort || oldPort === Number(port)) continue
+    for (const file of files) changed += rewriteLocalMagpieUrls(file, oldPort, port, log)
+  }
   return changed
 }
 
@@ -382,15 +451,64 @@ export function raiseDshStreamTimeoutsLive(ctx, port, log = () => {}) {
 
 // Start the Magpie-side bridge if needed and keep its watcher alive. The
 // watcher has a single-instance lock; starting it on every boot is harmless.
-async function setupMagpieBridge(cfg, log = () => {}) {
-  const port = Number(cfg.magpiePort) || DEFAULT_MAGPIE_PORT
+// Both addresses are dynamic: Magpie's port comes from gateway.json on every
+// boot, and the bridge port is taken from bridge_state.json or a free port.
+async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
   const dest = cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')
-  const upstream = cfg.magpieUpstream || DEFAULT_MAGPIE_UPSTREAM
+  const discovery = discoverMagpieUpstream()
+  if (!discovery && !cfg.magpieUpstream) {
+    log('magpie gateway not running; bridge skipped (no fixed port fallback)')
+    return { up: false, port: 0, magpiePort: 0 }
+  }
+  let upstream = cfg.magpieUpstream || (discovery && discovery.upstream)
+  let magpiePort = discovery ? Number(discovery.port) : 0
+  if (cfg.magpieUpstream) {
+    try {
+      const u = new URL(cfg.magpieUpstream)
+      upstream = cfg.magpieUpstream
+      magpiePort = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
+    } catch { upstream = '' }
+  }
+  if (!upstream) {
+    log('magpie gateway address unavailable; bridge skipped')
+    return { up: false, port: 0, magpiePort: 0 }
+  }
+
+  const existingCfg = readJson(path.join(dest, 'gateway_config.json')) || {}
+  let port = Number(cfg.magpiePort) || Number(existingCfg.listen_port) || 0
+  if (!port) {
+    try { port = await freePort() } catch (e) {
+      log(`magpie bridge free port: ${e && e.message ? e.message : e}`)
+      return { up: false, port: 0, magpiePort }
+    }
+  }
+  if (existingCfg.listen_port && Number(existingCfg.listen_port) !== port) {
+    const stopped = stopPort(Number(existingCfg.listen_port))
+    if (stopped) log(`stopped old magpie bridge on ${existingCfg.listen_port} (${stopped} pid)`)
+  }
+
   let copied = []
   try { copied = ensureBridgeFiles(dest, port, upstream, log) } catch (e) {
     log(`magpie bridge files: ${e && e.message ? e.message : e}`)
-    return false
+    return { up: false, port, magpiePort }
   }
+  const statePath = path.join(dest, 'bridge_state.json')
+  try {
+    fs.writeFileSync(statePath, JSON.stringify({
+      bridge_port: port,
+      magpie_port: magpiePort,
+      magpie_host: discovery ? discovery.host : '127.0.0.1',
+      magpie_scheme: discovery ? discovery.scheme : 'http',
+      main_port: Number(mainPort) || 0,
+      main_config: path.join(cfg.dest || path.join(LOCAL, 'xcapi-gateway'), 'gateway_config.json'),
+      upstream,
+      known_magpie_ports: [],
+      known_bridge_ports: [port]
+    }, null, 2))
+  } catch (e) {
+    log(`magpie bridge state: ${e && e.message ? e.message : e}`)
+  }
+
   let up = await health(port)
   if (up && copied.includes('gateway.py')) {
     const stopped = stopPort(port)
@@ -422,8 +540,7 @@ async function setupMagpieBridge(cfg, log = () => {}) {
       const exe = findPythonw(cfg.pythonPath)
       const child = spawn(exe, [
         watcher,
-        '--from', 'http://127.0.0.1:3425',
-        '--to', `http://127.0.0.1:${port}`,
+        '--state', statePath,
         '--log', path.join(dest, 'config_watch.log')
       ], { detached: true, stdio: 'ignore', windowsHide: true, cwd: dest })
       child.on('error', (e) => log(`config watcher spawn ${exe}: ${e.message}`))
@@ -435,9 +552,9 @@ async function setupMagpieBridge(cfg, log = () => {}) {
   // Only move client URLs onto the bridge when it is actually healthy.
   // Otherwise leave them direct (working, though unprotected) instead of
   // pointing every request at a dead local port.
-  if (up) wireLocalMagpieRoutes(port, log)
+  if (up) wireLocalMagpieRoutes(port, magpiePort, log, readKnownMagpiePorts(dest))
   else log('magpie bridge down; kept direct Magpie URLs')
-  return up
+  return { up, port, magpiePort }
 }
 
 function wireMagpie(port, log) {
@@ -473,7 +590,6 @@ function wireMagpie(port, log) {
 export function apply(ctx, config = {}) {
   const cfg = config && typeof config === 'object' ? config : {}
   const port = Number(cfg.port) || 3455
-  const magpiePort = Number(cfg.magpiePort) || DEFAULT_MAGPIE_PORT
   const dest = cfg.dest || path.join(LOCAL, 'xcapi-gateway')
   const autoStart = cfg.autoStart !== false
   const wireClients = cfg.wireClients !== false
@@ -491,6 +607,8 @@ export function apply(ctx, config = {}) {
   let routeTimer = null
   const boot = async () => {
     let bridgeUp = false
+    let bridgePort = 0
+    let bridgeMagpiePort = 0
     try {
       const copied = ensureFiles(dest)
       if (copied.length) log(`installed ${copied.join(', ')} -> ${dest}`)
@@ -520,20 +638,27 @@ export function apply(ctx, config = {}) {
       if (wireClients) {
         wireCodex(port, log)
         wireMagpie(port, log)
-        bridgeUp = await setupMagpieBridge(cfg, log)
-        if (!routeTimer) {
+        const bridge = await setupMagpieBridge(cfg, port, log)
+        bridgeUp = !!(bridge && bridge.up)
+        bridgePort = Number(bridge && bridge.port) || 0
+        bridgeMagpiePort = Number(bridge && bridge.magpiePort) || 0
+        if (!routeTimer && bridgePort) {
           routeTimer = setInterval(async () => {
             try {
-              if (await health(magpiePort)) wireLocalMagpieRoutes(magpiePort, log)
+              const found = discoverMagpieUpstream()
+              const liveMagpiePort = found ? Number(found.port) : bridgeMagpiePort
+              if (liveMagpiePort && await health(bridgePort)) {
+                wireLocalMagpieRoutes(bridgePort, liveMagpiePort, log, readKnownMagpiePorts(cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')))
+              }
             } catch { /* best effort */ }
           }, 5000)
         }
       }
       if (fixStreamTimeout) {
         raiseDshStreamTimeouts(port, log)
-        raiseDshStreamTimeouts(magpiePort, log)
+        if (bridgePort) raiseDshStreamTimeouts(bridgePort, log)
         raiseDshStreamTimeoutsLive(ctx, port, log)
-        raiseDshStreamTimeoutsLive(ctx, magpiePort, log)
+        if (bridgePort) raiseDshStreamTimeoutsLive(ctx, bridgePort, log)
       }
 
       log(`ready port=${port} health=${up ? 'up' : 'down'} bridge=${bridgeUp ? 'up' : 'down'} dest=${dest}`)

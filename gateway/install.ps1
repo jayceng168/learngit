@@ -24,8 +24,8 @@ param(
   [string]$CodexModel = "gpt-6.1-sol",
   [string]$Upstream = "https://api.xingchiapi.com/v1",
   [int]$Port = 3455,
-  [int]$MagpiePort = 3457,
-  [string]$MagpieUpstream = "http://127.0.0.1:3425",
+  [int]$MagpiePort = 0,
+  [string]$MagpieUpstream = "",
   [string]$Dest = "$env:LOCALAPPDATA\xcapi-gateway",
   [string]$MagpieDest = "$env:LOCALAPPDATA\xcapi-gateway-magpie",
   [switch]$Restart,
@@ -119,7 +119,9 @@ Say "xcapi-gateway installer"
 Say "  upstream : ${UpScheme}://${UpHost}:$UpPort"
 Say "  gateway  : $(GatewayUrl)"
 Say "  dest     : $Dest"
-Say "  magpie   : http://127.0.0.1:$MagpiePort -> $MagpieUpstream"
+$magpieBridgeDesc = if ($MagpiePort -gt 0) { "127.0.0.1:$MagpiePort" } else { "auto (free loopback port)" }
+$magpieUpstreamDesc = if ($MagpieUpstream) { $MagpieUpstream } else { "auto-discover from Magpie" }
+Say "  magpie   : $magpieBridgeDesc -> $magpieUpstreamDesc"
 if ($DryRun) { Warn "dry run: nothing will be written" }
 
 # ---------------------------------------------------------------- 1. install files
@@ -273,16 +275,21 @@ else {
     Warn "magpie may refresh these files from the provider; config_watch.py will repair them automatically."
   }
   $bridge = Join-Path $Here "magpie_bridge.ps1"
+  $resolvedMagpiePort = $MagpiePort
   if (Test-Path $bridge) {
     & $bridge -Port $MagpiePort -Upstream $MagpieUpstream -Dest $MagpieDest -MainDest $Dest -DryRun:$DryRun
+    $bridgeCfg = Join-Path $MagpieDest "gateway_config.json"
+    if (-not $DryRun -and (Test-Path $bridgeCfg)) {
+      try { $resolvedMagpiePort = [int]((Get-Content $bridgeCfg -Raw | ConvertFrom-Json).listen_port) } catch { }
+    }
   } else {
     Warn "magpie_bridge.ps1 not found; DSH/Codex Magpie providers were not bridged"
   }
-  if ($Dsh) {
+  if ($Dsh -and $resolvedMagpiePort -gt 0) {
     Get-ChildItem "$env:USERPROFILE\.dsh\profiles\*\cordis.patch.yml" -ErrorAction SilentlyContinue | ForEach-Object {
-      Set-StreamIdleTimeout $_.FullName $MagpiePort | Out-Null
+      Set-StreamIdleTimeout $_.FullName $resolvedMagpiePort | Out-Null
     }
-    Set-StreamIdleTimeout "$env:USERPROFILE\.dsh\settings.yaml" $MagpiePort | Out-Null
+    Set-StreamIdleTimeout "$env:USERPROFILE\.dsh\settings.yaml" $resolvedMagpiePort | Out-Null
   }
 }
 

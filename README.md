@@ -27,12 +27,14 @@ dsh plugin --profile desktop add github:jayceng168/learngit
 ```
 
 装好后重启 DSH。插件在每次启动时自己完成：把网关装到 `%LOCALAPPDATA%\xcapi-gateway`、
-拉起 `127.0.0.1:3455`；同时把 Magpie 本机端点（`127.0.0.1:3425`）也接到第二个网关
-`127.0.0.1:3457`，给 Codex 补 provider、把 DSH / Codex / Magpie 里所有指向 `3425` 的
-`baseURL` 自动改到 `3457`。缺什么补什么，已经对了就不动，不覆盖手改的 `gateway_config.json`。
+拉起主网关；同时探测 Magpie 当前实际监听地址（`~/.config/magpie/gateway.json`，读不到时查
+Magpie 进程的实时监听端口），在它前面再起一个桥接网关，并把 DSH / Codex / Magpie 等客户端里
+指向 Magpie 旧地址的 `baseURL` 自动改到桥接地址。桥接端口首次安装时从空闲回环端口里选，
+以后保持不变；Magpie 换端口时，`config_watch.py` 会自动发现并同步桥接上游和所有客户端配置。
 
-> 双上游：`xingchiapi → 3455`，`Magpie 本机 → 3457`。不管你在 DSH 里选的是
+> 双上游：`xingchiapi → 主网关`，`Magpie 本机 → 桥接网关`。不管你在 DSH 里选的是
 > `xingchiapi` 的模型还是 Magpie 的 `auto/*` 模型，请求都会经过折叠网关，不会换个模型就漏。
+> 直接写 `https://api.xingchiapi.com` 的客户端配置也会被自动改到主网关。
 
 同时自动做两处 DSH 适配：
 
@@ -88,7 +90,7 @@ docs/DETAIL.md      实现细节：折叠、摘要、重试怎么做的
 ```
 DSH / Codex / Magpie
         │
-        ├── xingchiapi 模型 ──────────────► xcapi-gateway      127.0.0.1:3455
+        ├── xingchiapi 模型 ──────────────► xcapi-gateway      主网关（默认 127.0.0.1:3455）
         │                                     │ ① UA 伪装成 codex_cli_rs/0.50.0
         │                                     │ ② 轮次折叠：老对话搬进 instructions（不丢内容）
         │                                     │ ③ 超上下文预算时才摘要 / 截断（可配）
@@ -96,16 +98,17 @@ DSH / Codex / Magpie
         │                                     ▼
         │                                   api.xingchiapi.com
         │
-        └── Magpie auto/* 模型 ───────────► magpie bridge      127.0.0.1:3457
+        └── Magpie auto/* 模型 ───────────► magpie bridge      自动选择空闲端口
                                               │ 同一套折叠 / 重试 / 缓存逻辑
                                               ▼
-                                            Magpie 127.0.0.1:3425
+                                            Magpie 当前监听地址（运行时发现）
 ```
 
 插件层另外做两件事：⑤ 给所有指向本网关的 DSH provider 补
 `streamIdleTimeoutMs: 1800000`（默认 300s，长推理会超时）；⑥ 给每个 agent 的
 `write` / `edit` / `apply_patch` / `pwsh` / `bash` 清洗空 `justification`。
-`config_watch.py` 每 3 秒检查 DSH / Codex 配置，发现被改回 `3425` 就重新改到 `3457`。
+`config_watch.py` 每 3 秒检查 DSH / Codex / Magpie 等客户端配置，发现被改回 Magpie 旧地址
+或直连 `api.xingchiapi.com` 时，自动改到对应的本地网关。
 
 | 情况 | 处理 | 是否有信息损失 |
 |---|---|---|
