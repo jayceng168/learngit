@@ -494,6 +494,21 @@ async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
   }
   const statePath = path.join(dest, 'bridge_state.json')
   try {
+    const previousState = readJson(statePath) || {}
+    const asPort = (value) => {
+      const n = Number(value)
+      return Number.isInteger(n) && n > 0 ? n : 0
+    }
+    const knownMagpiePorts = [...new Set([
+      ...(Array.isArray(previousState.known_magpie_ports) ? previousState.known_magpie_ports : []),
+      previousState.magpie_port,
+      magpiePort
+    ].map(asPort).filter(Boolean))].slice(-10)
+    const knownBridgePorts = [...new Set([
+      ...(Array.isArray(previousState.known_bridge_ports) ? previousState.known_bridge_ports : []),
+      previousState.bridge_port,
+      port
+    ].map(asPort).filter(Boolean))].slice(-10)
     fs.writeFileSync(statePath, JSON.stringify({
       bridge_port: port,
       magpie_port: magpiePort,
@@ -502,8 +517,8 @@ async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
       main_port: Number(mainPort) || 0,
       main_config: path.join(cfg.dest || path.join(LOCAL, 'xcapi-gateway'), 'gateway_config.json'),
       upstream,
-      known_magpie_ports: [],
-      known_bridge_ports: [port]
+      known_magpie_ports: knownMagpiePorts,
+      known_bridge_ports: knownBridgePorts
     }, null, 2))
   } catch (e) {
     log(`magpie bridge state: ${e && e.message ? e.message : e}`)

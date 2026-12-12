@@ -10,7 +10,7 @@
 - `magpie_discover.py` 不再只信任 `~/.config/magpie/gateway.json` 里记录的地址：即使 PID 还活着，
   也会校验该端口确实由 Magpie 进程在监听；端口已变但文件未更新时回退到实时监听端口。
 - `magpie_bridge.ps1` 重复部署时保留 `known_magpie_ports` / `known_bridge_ports`，
-  `index.js` 的周期重写也会读取历史端口，Magpie 换端口后所有客户端配置仍能被改到当前桥接地址。
+  `index.js` 启动和周期重写都会合并并读取历史端口，Magpie 换端口后所有客户端配置仍能被改到当前桥接地址。
 
 ### Changed
 
