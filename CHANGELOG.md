@@ -3,6 +3,22 @@
 本项目的所有重要变更都记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.3.2] - 2026-12-12
+
+### Fixed
+
+- **HTTP 200 后才出现的瞬时上游失败自动重试**：星匣有时先返回 200，再在 SSE 里发送
+  `response.failed` / `upstream_error`（例如 `Upstream service temporarily unavailable`）。
+  网关现在会在向客户端写任何正文前缓冲 SSE 开头，识别到失败就整请求重发；客户端只看到最终成功结果。
+- 非流式 `application/json` 响应里的瞬时错误（`{"error":{"type":"upstream_error"...}}`）同样会重试。
+- 已经输出正文后才发生的失败不会重试，避免重复文本或重复执行工具调用。
+- `stream_prebuffer_ms` 默认 6 分钟，覆盖上游约 5.5 分钟才报 `Upstream response stream timed out` 的场景；
+  正常请求一旦出现正文立即放行，不会额外等待。
+
+### Changed
+
+- `test/build_zip.py` 从 `package.json` 读取版本号，不再写死 1.3.0。
+
 ## [1.3.1] - 2026-12-12
 
 ### Fixed
@@ -150,6 +166,8 @@ DSH 兼容性修复：把两类高频中断在插件层消化掉。
   所以不存在"一个进程内插件同时改三条线"的形态。
 - DSH 插件以 `link:` 方式安装，仓库目录不能移动或删除，否则插件加载失败。
 
-[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/jayceng168/learngit/compare/v1.3.1...v1.3.2
+[1.3.1]: https://github.com/jayceng168/learngit/releases/tag/v1.3.1
 [1.0.1]: https://github.com/jayceng168/learngit/releases/tag/v1.0.1
 [1.0.0]: https://github.com/jayceng168/learngit/releases/tag/v1.0.0

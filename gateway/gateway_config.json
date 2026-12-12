@@ -31,5 +31,9 @@
   "retry_attempts": 3,
   "retry_backoff_ms": 1500,
   "retry_max_wait_ms": 30000,
+  "stream_retry_on_sse": true,
+  "stream_retry_on_json": true,
+  "stream_prebuffer_ms": 360000,
+  "stream_prebuffer_bytes": 1048576,
   "retry_status": [429, 500, 502, 503, 504, 520, 521, 522, 523, 524]
 }

@@ -26,6 +26,7 @@ import http.client
 import http.server
 import json
 import os
+import socket
 import ssl
 import sys
 import threading
@@ -66,6 +67,11 @@ DEFAULTS = {"enabled": True, "mode": "flatten", "unit_limit": 85, "tail_units": 
             # 上游偶发 5xx / 524 / 连接被重置时自动重试（星匣的 upstream_error 多半是瞬时的）
             "retry_attempts": 3, "retry_backoff_ms": 1500, "retry_max_wait_ms": 30000,
             "retry_status": [429, 500, 502, 503, 504, 520, 521, 522, 523, 524],
+            # 星匣有时 HTTP 200 后才在 SSE 里发 response.failed（upstream_error /
+            # Service temporarily unavailable）。在客户端看到任何正文前缓冲开头，
+            # 识别到这种失败就整请求重发；超过缓冲上限仍无正文则按失败处理。
+            "stream_retry_on_sse": True, "stream_prebuffer_ms": 360000,
+            "stream_prebuffer_bytes": 1048576, "stream_retry_on_json": True,
             # 通用：上游地址、伪装 UA、监听端口、chat/completions 折叠
             "up_host": UP_HOST, "up_port": UP_PORT, "up_scheme": "https",
             "user_agent": SPOOF_UA, "listen_host": LISTEN_HOST, "listen_port": LISTEN_PORT,
@@ -1033,6 +1039,121 @@ class _FakeResp:
         return [("Content-Type", "application/json")]
 
 
+# SSE 的“正文已开始”信号：只要看到这些，就不能重试（否则会重复输出）。
+_SSE_CONTENT = (
+    b"response.output_text.delta",
+    b"response.function_call_arguments.delta",
+    b"response.reasoning_text.delta",
+    b"response.reasoning_summary_text.delta",
+    b"response.refusal.delta",
+    b"response.completed",
+)
+# 星匣在 HTTP 200 SSE 里返回的瞬时失败信号。
+_SSE_FAILURE = (
+    b"response.failed",
+    b"event: error",
+    b'"type":"error"',
+    b'"type": "error"',
+    b'"status":"failed"',
+    b'"status": "failed"',
+    b"upstream_error",
+    b"upstream service temporarily unavailable",
+)
+
+
+def _sse_verdict(buf):
+    """返回 wait / content / failure；只看完整 SSE event，防止正文里恰好出现错误字样误判。"""
+    data = buf.replace(b"\r\n", b"\n")
+    blocks = data.split(b"\n\n")
+    for block in blocks:
+        low = block.lower()
+        if any(x in low for x in _SSE_CONTENT):
+            return "content"
+        if any(x in low for x in _SSE_FAILURE):
+            return "failure"
+    return "wait"
+
+
+def _read_sse_prefix(r, max_bytes=1048576, max_seconds=360.0):
+    """在不向客户端写正文的前提下读取 SSE 开头，识别 200 响应里的 response.failed。"""
+    if not hasattr(r, "read1"):
+        return b"", "wait"
+    sock = None
+    try:
+        sock = r.fp.raw._sock
+    except Exception:
+        sock = None
+    old_timeout = None
+    if sock is not None:
+        try:
+            old_timeout = sock.gettimeout()
+        except Exception:
+            pass
+    buf = b""
+    deadline = time.time() + max_seconds
+    try:
+        while len(buf) < max_bytes:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                # 到了缓冲上限还没有任何正文：当作一次失败重试（此时客户端还没收到内容）。
+                return buf, "failure"
+            if sock is not None:
+                try:
+                    sock.settimeout(max(0.1, remaining))
+                except Exception:
+                    pass
+            try:
+                d = r.read1(65536)
+            except (socket.timeout, TimeoutError):
+                # 超时的 HTTPResponse 无法再读；返回 failure 让上层关闭连接并重试。
+                return buf, "failure"
+            if not d:
+                return buf, "eof"
+            buf += d
+            verdict = _sse_verdict(buf)
+            if verdict != "wait":
+                return buf, verdict
+        return buf, "wait"
+    finally:
+        if sock is not None and old_timeout is not None:
+            try:
+                sock.settimeout(old_timeout)
+            except Exception:
+                pass
+
+
+def _json_failure(data):
+    """判断 HTTP 200 JSON 响应是否其实是上游瞬时错误（而不是正常结果）。"""
+    try:
+        obj = json.loads(data.decode("utf-8", "replace"))
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("type") in ("response.failed", "error"):
+        return True
+    if str(obj.get("status") or "").lower() == "failed":
+        return True
+    err = obj.get("error")
+    if err:
+        txt = json.dumps(err, ensure_ascii=False).lower()
+        return any(k in txt for k in ("upstream_error", "upstream service",
+                                      "temporarily unavailable", "service unavailable",
+                                      "stream timed out", "connection lost"))
+    return False
+
+
+def _read_json_prefix(r, max_bytes=1048576):
+    """非流式响应也先读一小段：HTTP 200 + 错误 JSON 同样可以在转发前重试。"""
+    try:
+        data = r.read(max_bytes)
+    except Exception:
+        return b"", "wait"
+    if not data:
+        return b"", "eof"
+    return data, ("failure" if _json_failure(data) else "content")
+
+
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1128,8 +1249,12 @@ class H(http.server.BaseHTTPRequestHandler):
         retry_status = set(int(x) for x in (cfg.get("retry_status")
                                             or [429, 500, 502, 503, 504, 520, 521, 522, 523, 524]))
         conn = r = None
+        prefix = b""
+        retried = 0
+        final_failure = False
         t0 = time.time()
         for attempt in range(1, tries + 1):
+            prefix = b""
             try:
                 conn = up_conn(cfg)
                 conn.request(self.command, self.path, body=body or None, headers=hdrs)
@@ -1146,6 +1271,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     return
                 wait = min(max_ms, base_ms * (2 ** (attempt - 1))) / 1000.0
                 log("!! upstream err %r -> retry %d/%d in %.1fs" % (e, attempt, tries, wait))
+                retried = attempt
                 time.sleep(wait)
                 continue
 
@@ -1165,9 +1291,71 @@ class H(http.server.BaseHTTPRequestHandler):
                     conn.close()
                 except Exception:
                     pass
+                retried = attempt
                 time.sleep(wait)
                 continue
+
+            # 星匣有时先回 200，再在 SSE 里发 response.failed / upstream_error。
+            # 此时客户端还没收到任何正文；把开头缓冲住，识别到失败就整请求重发。
+            ctype = ""
+            try:
+                ctype = (r.getheader("Content-Type") or "").lower()
+            except Exception:
+                pass
+            if r.status == 200 and "text/event-stream" in ctype and cfg.get("stream_retry_on_sse", True):
+                max_bytes = max(4096, int(cfg.get("stream_prebuffer_bytes") or 1048576))
+                max_secs = max(0.0, float(cfg.get("stream_prebuffer_ms") or 120000) / 1000.0)
+                try:
+                    prefix, verdict = _read_sse_prefix(r, max_bytes, max_secs)
+                except Exception as e:
+                    log("!! sse prefix err %r" % (e,))
+                    prefix, verdict = b"", "failure"
+                if verdict in ("failure", "eof") and attempt < tries:
+                    wait = min(max_ms, base_ms * (2 ** (attempt - 1))) / 1000.0
+                    log("!! upstream 200 SSE %s before output -> retry %d/%d in %.1fs"
+                        % (verdict, attempt, tries, wait))
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    retried = attempt
+                    time.sleep(wait)
+                    continue
+                if verdict in ("failure", "eof"):
+                    log("!! upstream 200 SSE %s before output (tried %d times)"
+                        % (verdict, attempt))
+                    final_failure = True
+            elif r.status == 200 and "application/json" in ctype and cfg.get("stream_retry_on_json", True):
+                max_bytes = max(4096, int(cfg.get("stream_prebuffer_bytes") or 1048576))
+                try:
+                    prefix, verdict = _read_json_prefix(r, max_bytes)
+                except Exception as e:
+                    log("!! json prefix err %r" % (e,))
+                    prefix, verdict = b"", "failure"
+                if verdict == "failure" and attempt < tries:
+                    wait = min(max_ms, base_ms * (2 ** (attempt - 1))) / 1000.0
+                    log("!! upstream 200 JSON %s before output -> retry %d/%d in %.1fs"
+                        % (verdict, attempt, tries, wait))
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    retried = attempt
+                    time.sleep(wait)
+                    continue
+                if verdict == "failure":
+                    log("!! upstream 200 JSON %s before output (tried %d times)"
+                        % (verdict, attempt))
+                    final_failure = True
             break
+
+        if final_failure:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            r = _FakeResp(502, b'{"error":{"message":"proxy upstream failed before output","type":"upstream_error"}}',
+                          reason="Bad Gateway")
 
         # 上下文超限时，缩小折叠预算重发一次（比整轮失败好）
         if r.status == 400 and trim_info and self.command in ("POST", "PUT"):
@@ -1214,12 +1402,18 @@ class H(http.server.BaseHTTPRequestHandler):
             if k.lower() in DROP or k.lower() == "content-length":
                 continue
             self.send_header(k, v)
+        if retried:
+            self.send_header("X-Xcapi-Retried", str(retried))
         if trim_info:
             self.send_header("X-Xcapi-Proxy-Trim", trim_info.encode("ascii", "replace").decode())
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         meter = _CacheMeter()
         try:
+            if prefix:
+                meter.feed(prefix)
+                self.wfile.write(b"%X\r\n%s\r\n" % (len(prefix), prefix))
+                self.wfile.flush()
             while True:
                 d = r.read(4096)
                 if not d:

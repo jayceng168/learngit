@@ -1,6 +1,6 @@
 {
   "name": "dsh-xcapi-gateway",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "type": "module",
   "description": "Keeps long DSH / Codex / Magpie sessions alive under upstream turn limits: auto-wires every local provider (xingchiapi and Magpie) through folding gateways, with cache-friendly history and config self-repair.",
   "keywords": [

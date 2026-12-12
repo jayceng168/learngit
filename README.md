@@ -1,7 +1,7 @@
 # xcapi-gateway
 
 装完之后，**DSH / Codex CLI / Magpie** 的长会话不会再被上游的「100 轮上限」掐断，
-偶发的 5xx / 524 / 连接重置也会自动重试。
+偶发的 5xx / 524 / 连接重置，以及 HTTP 200 后才出现的 SSE/JSON `upstream_error`，也会自动重试。
 
 本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
 
@@ -95,7 +95,7 @@ DSH / Codex / Magpie
         │                                     │ ① UA 伪装成 codex_cli_rs/0.50.0
         │                                     │ ② 轮次折叠：老对话搬进 instructions（不丢内容）
         │                                     │ ③ 超上下文预算时才摘要 / 截断（可配）
-        │                                     │ ④ 429/5xx/524/连接重置 自动重试
+        │                                     │ ④ 429/5xx/524/连接重置/200 SSE失败 自动重试
         │                                     ▼
         │                                   api.xingchiapi.com
         │
@@ -126,6 +126,9 @@ DSH / Codex / Magpie
 - 把 200 轮对话折叠成 0 个单元后请求返回 200，且模型答出了埋在早期轮次里的标记串 `ZEBRA-7731`。
 - 真实流量连续 26 次折叠，0 次 400。
 - 重试路径桩测：`503 ×2 → 200`，2.0 秒。
+- HTTP 200 SSE `response.failed` 桩测：第 1 次失败、第 2 次成功，客户端只收到最终正文，`X-Xcapi-Retried: 1`。
+- HTTP 200 JSON `upstream_error` 桩测：同样整请求重试并返回最终结果。
+- 已输出正文后再失败：原样转发、不重试，避免重复输出。
 - 摘要路径：7628 token 的早期段落压到 697 token，关键标记保留。
 
 ## 缓存（命中率）
@@ -163,13 +166,32 @@ http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
 | `cache_key_fill` | `true` | 请求没带 `prompt_cache_key` 时，用 `session_id` 补一个稳定值 |
 | `cache_retention` | `""` | 非空时给请求补 `prompt_cache_retention`（如 `24h`） |
 
+## 上游瞬时错误重试
+
+网关会对以下情况整请求重试（`retry_attempts`，默认 3 次，指数退避）：
+
+- HTTP `429` / `5xx` / `520`–`524`
+- 连接重置、读超时、TLS 握手超时
+- **HTTP 200 的 SSE 开头**是 `response.failed` / `upstream_error`（例如 `Upstream service temporarily unavailable`），且客户端尚未收到任何正文
+- **HTTP 200 的 JSON** 是 `{"error":{"type":"upstream_error"...}}`
+
+SSE 开头会缓冲到第一次出现正文事件（`response.output_text.delta`、`response.function_call_arguments.delta` 等）为止；
+一旦出现正文立即转发。之后才发生的失败不会重试，避免重复输出或重复执行工具调用。
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `stream_retry_on_sse` | `true` | 是否对 HTTP 200 SSE 开头的 `response.failed` 重试 |
+| `stream_retry_on_json` | `true` | 是否对 HTTP 200 JSON 的错误对象重试 |
+| `stream_prebuffer_ms` | `360000` | SSE 缓冲等待上限（毫秒）；默认 6 分钟，覆盖上游约 5.5 分钟才报 `Upstream response stream timed out` |
+| `stream_prebuffer_bytes` | `1048576` | SSE 开头最多缓冲的字节数 |
+
 ## 限制（如实说明）
 
 - 上游那条限制本身没有被删掉，只是请求不再触发它；上游换口径就得跟着改。
 - 只保护**走网关**的流量。手动把 `baseURL` 改回直连地址的客户端照旧撞墙；插件和
   `config_watch.py` 会自动修回，但前提是插件/监控进程在跑。
 - 折叠后老的工具调用是文本形态，内容完整但结构化语义弱化。
-- 流已经开始后再中断无法重试（只能靠客户端重发）。
+- 正文已经开始输出后再中断无法重试（只能靠客户端重发）；网关只保证「还没输出正文」的失败可以透明重试。
 - Magpie 会周期性重写自己的配置；`config_watch.py` 会每 3 秒自动修回，不再需要手工重跑。
 - Codex 没有请求改写钩子，只能通过 `model_providers` 指过来；DSH 有真插件 API，
   Magpie 的接入点是它的模型注册表——三个客户端的扩展点不同，这是"一个插件"的边界。
