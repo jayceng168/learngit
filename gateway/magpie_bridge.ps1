@@ -96,17 +96,22 @@ if (-not $Upstream) {
 }
 
 try { $u = [Uri]$Upstream } catch { Warn "invalid upstream: $Upstream"; return }
+$magpiePort = if ($discovery -and $discovery.port) { [int]$discovery.port } else { $u.Port }
+$magpieHost = if ($discovery -and $discovery.host) { [string]$discovery.host } else { $u.Host }
+$magpieScheme = if ($discovery -and $discovery.scheme) { [string]$discovery.scheme } else { $u.Scheme }
 
 # Prefer the existing bridge port if it is still healthy; otherwise let the OS
 # choose a free loopback port.  This is our own port, not Magpie's.
-if ($Port -le 0) {
+if ($Port -le 0 -or ($magpiePort -gt 0 -and $Port -eq $magpiePort)) {
   $existing = $null
   $existingPath = Join-Path $Dest "gateway_config.json"
   if (Test-Path $existingPath) {
     try { $existing = Get-Content $existingPath -Raw | ConvertFrom-Json } catch { $existing = $null }
   }
-  if ($existing -and [int]$existing.listen_port -gt 0) {
+  if ($existing -and [int]$existing.listen_port -gt 0 -and [int]$existing.listen_port -ne $magpiePort) {
     $Port = [int]$existing.listen_port
+  } else {
+    $Port = 0
   }
   if ($Port -le 0) {
     $Port = [int](& $python (Join-Path $Here "magpie_discover.py") --free-port 0)
@@ -132,9 +137,6 @@ $cfg.up_host = $u.Host
 $cfg.up_port = if ($u.IsDefaultPort) { if ($u.Scheme -eq "https") { 443 } else { 80 } } else { $u.Port }
 Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 10)
 
-$magpiePort = if ($discovery -and $discovery.port) { [int]$discovery.port } else { $u.Port }
-$magpieHost = if ($discovery -and $discovery.host) { [string]$discovery.host } else { $u.Host }
-$magpieScheme = if ($discovery -and $discovery.scheme) { [string]$discovery.scheme } else { $u.Scheme }
 $mainPort = 0
 $mainCfgPath = Join-Path $MainDest "gateway_config.json"
 if (Test-Path $mainCfgPath) {
@@ -148,6 +150,8 @@ if (Test-Path $statePath) {
     $oldState = Get-Content $statePath -Raw | ConvertFrom-Json
     if ($oldState.known_magpie_ports) { $knownMagpiePorts = @($oldState.known_magpie_ports | ForEach-Object { [int]$_ }) }
     if ($oldState.known_bridge_ports) { $knownBridgePorts = @($oldState.known_bridge_ports | ForEach-Object { [int]$_ }) }
+    if ($oldState.magpie_port) { $knownMagpiePorts += [int]$oldState.magpie_port }
+    if ($oldState.bridge_port) { $knownBridgePorts += [int]$oldState.bridge_port }
   } catch { }
 }
 if (-not ($knownMagpiePorts -contains $magpiePort)) { $knownMagpiePorts += $magpiePort }

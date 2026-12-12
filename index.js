@@ -277,7 +277,14 @@ function readKnownMagpiePorts(dest) {
   } catch { return [] }
 }
 
-function wireLocalMagpieRoutes(port, magpiePort, log = () => {}, extraOldPorts = []) {
+function readKnownBridgePorts(dest) {
+  try {
+    const state = readJson(path.join(dest, 'bridge_state.json')) || {}
+    return Array.isArray(state.known_bridge_ports) ? state.known_bridge_ports : []
+  } catch { return [] }
+}
+
+function wireLocalMagpieRoutes(port, magpiePort, log = () => {}, extraOldPorts = [], extraOldBridgePorts = []) {
   const files = [
     path.join(HOME, '.dsh', 'settings.yaml'),
     path.join(HOME, '.dsh', 'cordis.patch.yml'),
@@ -305,7 +312,11 @@ function wireLocalMagpieRoutes(port, magpiePort, log = () => {}, extraOldPorts =
     }
   } catch { /* no models */ }
   let changed = 0
-  const oldPorts = new Set([Number(magpiePort), ...extraOldPorts.map(Number)])
+  const oldPorts = new Set([
+    Number(magpiePort),
+    ...extraOldPorts.map(Number),
+    ...extraOldBridgePorts.map(Number)
+  ])
   for (const oldPort of oldPorts) {
     if (!oldPort || oldPort === Number(port)) continue
     for (const file of files) changed += rewriteLocalMagpieUrls(file, oldPort, port, log)
@@ -476,13 +487,18 @@ async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
 
   const existingCfg = readJson(path.join(dest, 'gateway_config.json')) || {}
   let port = Number(cfg.magpiePort) || Number(existingCfg.listen_port) || 0
+  if (port && magpiePort && Number(port) === Number(magpiePort)) {
+    log(`bridge port ${port} is now used by Magpie; choosing another`)
+    port = 0
+  }
   if (!port) {
     try { port = await freePort() } catch (e) {
       log(`magpie bridge free port: ${e && e.message ? e.message : e}`)
       return { up: false, port: 0, magpiePort }
     }
   }
-  if (existingCfg.listen_port && Number(existingCfg.listen_port) !== port) {
+  if (existingCfg.listen_port && Number(existingCfg.listen_port) !== port &&
+      Number(existingCfg.listen_port) !== Number(magpiePort)) {
     const stopped = stopPort(Number(existingCfg.listen_port))
     if (stopped) log(`stopped old magpie bridge on ${existingCfg.listen_port} (${stopped} pid)`)
   }
@@ -567,7 +583,7 @@ async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
   // Only move client URLs onto the bridge when it is actually healthy.
   // Otherwise leave them direct (working, though unprotected) instead of
   // pointing every request at a dead local port.
-  if (up) wireLocalMagpieRoutes(port, magpiePort, log, readKnownMagpiePorts(dest))
+  if (up) wireLocalMagpieRoutes(port, magpiePort, log, readKnownMagpiePorts(dest), readKnownBridgePorts(dest))
   else log('magpie bridge down; kept direct Magpie URLs')
   return { up, port, magpiePort }
 }
@@ -663,7 +679,7 @@ export function apply(ctx, config = {}) {
               const found = discoverMagpieUpstream()
               const liveMagpiePort = found ? Number(found.port) : bridgeMagpiePort
               if (liveMagpiePort && await health(bridgePort)) {
-                wireLocalMagpieRoutes(bridgePort, liveMagpiePort, log, readKnownMagpiePorts(cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')))
+                wireLocalMagpieRoutes(bridgePort, liveMagpiePort, log, readKnownMagpiePorts(cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')), readKnownBridgePorts(cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')))
               }
             } catch { /* best effort */ }
           }, 5000)
