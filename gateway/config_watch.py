@@ -163,6 +163,24 @@ def state_sync(state_path, log_path):
             state["magpie_scheme"] = found.get("scheme") or "http"
             state["upstream"] = found.get("upstream") or state.get("upstream") or ""
             changed = True
+    # Magpie can take the port our bridge was using (for example after a
+    # restart).  Never let the bridge proxy to itself; move it to a new free
+    # port and remember the old one so client URLs are rewritten.
+    if state.get("bridge_port") and state.get("magpie_port"):
+        try:
+            bridge_port = int(state["bridge_port"])
+            magpie_port = int(state["magpie_port"])
+        except (TypeError, ValueError):
+            bridge_port = magpie_port = 0
+        if bridge_port and bridge_port == magpie_port and magpie_discover is not None:
+            new_bridge = magpie_discover.free_port(0)
+            if new_bridge and new_bridge != bridge_port:
+                known = [int(p) for p in state.get("known_bridge_ports", []) if str(p).isdigit()]
+                known.append(bridge_port)
+                state["known_bridge_ports"] = sorted(set(known))[-10:]
+                state["bridge_port"] = new_bridge
+                log(log_path, "bridge port %d taken by Magpie; moved bridge to %d" % (bridge_port, new_bridge))
+                changed = True
     if not state.get("bridge_port"):
         preferred = int((read_json(os.path.join(os.path.dirname(os.path.abspath(state_path)), CONFIG_NAME)) or {}).get("listen_port") or 0)
         if magpie_discover is not None:
