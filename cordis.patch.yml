@@ -1,4 +1,4 @@
 - insert:
     - id: xcapi-gateway
-      name: '@local/xcapi-gateway'
+      name: 'dsh-xcapi-gateway'
       config: {}

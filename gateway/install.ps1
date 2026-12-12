@@ -24,7 +24,10 @@ param(
   [string]$CodexModel = "gpt-6.1-sol",
   [string]$Upstream = "https://api.xingchiapi.com/v1",
   [int]$Port = 3455,
+  [int]$MagpiePort = 3457,
+  [string]$MagpieUpstream = "http://127.0.0.1:3425",
   [string]$Dest = "$env:LOCALAPPDATA\xcapi-gateway",
+  [string]$MagpieDest = "$env:LOCALAPPDATA\xcapi-gateway-magpie",
   [switch]$Restart,
   [switch]$DryRun
 )
@@ -57,7 +60,7 @@ function GatewayUrl { "http://127.0.0.1:$Port/v1" }
 # DSH's pi-ai provider defaults to a 300 s stream idle timeout. Long reasoning
 # turns can exceed that and fail with "pi-ai stream idle timeout after 300000ms".
 # Raise it for every provider whose baseURL points at this gateway.
-function Set-StreamIdleTimeout($path) {
+function Set-StreamIdleTimeout($path, $TargetPort = $Port) {
   if (-not (Test-Path $path)) { return 0 }
   $lines = @(Get-Content $path)
   $out = New-Object System.Collections.Generic.List[string]
@@ -66,7 +69,7 @@ function Set-StreamIdleTimeout($path) {
     $line = $lines[$i]
     $out.Add($line)
     if ($line -notmatch '^(\s*)baseURL:\s*["'']?http://127\.0\.0\.1:(\d+)/v1["'']?\s*$') { continue }
-    if ([int]$Matches[2] -ne $Port) { continue }
+    if ([int]$Matches[2] -ne $TargetPort) { continue }
     $indent = $Matches[1]
     $found = -1
     for ($j = $i + 1; $j -lt $lines.Count; $j++) {
@@ -116,6 +119,7 @@ Say "xcapi-gateway installer"
 Say "  upstream : ${UpScheme}://${UpHost}:$UpPort"
 Say "  gateway  : $(GatewayUrl)"
 Say "  dest     : $Dest"
+Say "  magpie   : http://127.0.0.1:$MagpiePort -> $MagpieUpstream"
 if ($DryRun) { Warn "dry run: nothing will be written" }
 
 # ---------------------------------------------------------------- 1. install files
@@ -266,7 +270,19 @@ else {
         Ok "$($f.Name): $old -> $new"
       }
     }
-    Warn "magpie may refresh these files from the provider; re-run this installer (-Magpie) if it reverts."
+    Warn "magpie may refresh these files from the provider; config_watch.py will repair them automatically."
+  }
+  $bridge = Join-Path $Here "magpie_bridge.ps1"
+  if (Test-Path $bridge) {
+    & $bridge -Port $MagpiePort -Upstream $MagpieUpstream -Dest $MagpieDest -MainDest $Dest -DryRun:$DryRun
+  } else {
+    Warn "magpie_bridge.ps1 not found; DSH/Codex Magpie providers were not bridged"
+  }
+  if ($Dsh) {
+    Get-ChildItem "$env:USERPROFILE\.dsh\profiles\*\cordis.patch.yml" -ErrorAction SilentlyContinue | ForEach-Object {
+      Set-StreamIdleTimeout $_.FullName $MagpiePort | Out-Null
+    }
+    Set-StreamIdleTimeout "$env:USERPROFILE\.dsh\settings.yaml" $MagpiePort | Out-Null
   }
 }
 

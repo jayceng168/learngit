@@ -13,16 +13,19 @@
 
 ## 装完会发生什么
 
-1. 网关程序被复制到 `%LOCALAPPDATA%\xcapi-gateway`（首次安装时）。
-2. 网关被拉起并监听 `127.0.0.1:3455`；已经开着就复用，不重复启动。
+1. 主网关程序被复制到 `%LOCALAPPDATA%\xcapi-gateway`，Magpie 桥接到
+   `%LOCALAPPDATA%\xcapi-gateway-magpie`（首次安装时）。
+2. 主网关拉起并监听 `127.0.0.1:3455`（xingchiapi 上游）；Magpie 桥监听
+   `127.0.0.1:3457`，上游是 Magpie 本机 `127.0.0.1:3425`。
 3. 检测到 `~/.codex/config.toml` 就追加 `[model_providers.xcapi-gateway]`
    这一段（**不**改你当前的 `model_provider`，切不切由你决定）。
 4. 检测到 `~/.cache/magpie/models/*.json` 且上游仍直连星匣，就把 `base`
-   改到本地网关（Magpie 是路由层，这是它的接入点）。
+   改到主网关（Magpie 是路由层，这是它的接入点）。
 5. 所有被改过的文件都留一份 `*.bak-gw`。
 
-插件本身**不**改 DSH 的 provider 配置：那条改动由安装脚本一次性写入，
-避免和 Magpie 的周期性重写打架。
+插件会在启动时及每 5 秒把 DSH / Codex 里指向 `127.0.0.1:3425` 的 `baseURL`
+改到 `127.0.0.1:3457`；独立进程 `config_watch.py` 也会每 3 秒做同样的事，
+所以 Magpie 周期性重写配置不会把请求漏回直连。
 
 ## 三条处理路径
 

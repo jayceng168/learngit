@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-12
+
+通用接管：不再只保护 `xingchiapi` 一条线，Magpie 本机模型也自动走折叠网关。
+
+### Added
+
+- **Magpie 本机上游桥接（3457 → 3425）**：新增 `gateway/magpie_bridge.ps1` 和第二个网关实例配置。
+  `install.ps1 -Magpie` / `-All` 会部署并启动它，插件每次启动也会自动部署。
+- **配置文件自动修复**：新增 `gateway/config_watch.py`，每 3 秒把 `~/.dsh/settings.yaml`、
+  `~/.dsh/profiles/*/cordis.patch.yml`、`~/.codex/config.toml` 里的
+  `http://127.0.0.1:3425` 改回 `http://127.0.0.1:3457`（单实例锁，重复启动安全）。
+- **插件内置兜底**：`index.js` 启动时和每 5 秒也会做同样的本地 URL 修复，覆盖 watcher 尚未启动的窗口。
+- **双网关配置**：`magpiePort`（默认 3457）、`magpieUpstream`（默认 `http://127.0.0.1:3425`）、
+  `magpieDest` 可在插件 config 中覆盖。
+
+### Fixed
+
+- `cordis.patch.yml` 的插件名从 `@local/xcapi-gateway` 改为 `dsh-xcapi-gateway`，与
+  `package.json` 的 `name` 一致；此前从 GitHub 安装时因名称不匹配可能加载不到。
+- `install.ps1` / `uninstall.ps1` 同时覆盖主网关和 Magpie 网关，并在卸载时恢复所有 `.bak-gw` 备份。
+
 ## [1.2.1] - 2026-12-12
 
 DSH 兼容性修复：把两类高频中断在插件层消化掉。

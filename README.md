@@ -27,8 +27,12 @@ dsh plugin --profile desktop add github:jayceng168/learngit
 ```
 
 装好后重启 DSH。插件在每次启动时自己完成：把网关装到 `%LOCALAPPDATA%\xcapi-gateway`、
-拉起 `127.0.0.1:3455`、给 Codex 补 provider、把 Magpie 的 `base` 指过来。
-缺什么补什么，已经对了就不动，不覆盖手改的 `gateway_config.json`。
+拉起 `127.0.0.1:3455`；同时把 Magpie 本机端点（`127.0.0.1:3425`）也接到第二个网关
+`127.0.0.1:3457`，给 Codex 补 provider、把 DSH / Codex / Magpie 里所有指向 `3425` 的
+`baseURL` 自动改到 `3457`。缺什么补什么，已经对了就不动，不覆盖手改的 `gateway_config.json`。
+
+> 双上游：`xingchiapi → 3455`，`Magpie 本机 → 3457`。不管你在 DSH 里选的是
+> `xingchiapi` 的模型还是 Magpie 的 `auto/*` 模型，请求都会经过折叠网关，不会换个模型就漏。
 
 同时自动做两处 DSH 适配：
 
@@ -74,7 +78,7 @@ powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All -Restart   # �
 package.json        插件清单（dsh.bundle.patch 指向 cordis.patch.yml）
 index.js            插件入口：部署载荷、拉起网关、接线 Codex / Magpie
 cordis.patch.yml    注入 DSH 的 bundle 补丁
-gateway/            独立网关：gateway.py / run.py / 一键安装脚本
+gateway/            独立网关：gateway.py / run.py / config_watch.py / magpie_bridge.ps1 / 一键安装脚本
 locale/             插件文案（zh / en）
 docs/DETAIL.md      实现细节：折叠、摘要、重试怎么做的
 ```
@@ -83,18 +87,25 @@ docs/DETAIL.md      实现细节：折叠、摘要、重试怎么做的
 
 ```
 DSH / Codex / Magpie
-        │  OpenAI API（responses 或 chat/completions）
-        ▼
-  xcapi-gateway  127.0.0.1:3455
-        │  ① UA 伪装成 codex_cli_rs/0.50.0（星匣只认这个 UA）
-        │  ② 轮次折叠：把老对话原样渲染成文本搬进 instructions（不丢内容）
-        │  ③ 超上下文预算时才摘要 / 截断（可配）
-        │  ④ 429/5xx/524/连接重置 自动重试（指数退避）
-        │  ⑤ DSH provider 自动补 streamIdleTimeoutMs（默认 300s -> 1800s）
-        │  ⑥ DSH agent 工具参数清洗（空 justification 不再报错）
-        ▼
-  api.xingchiapi.com
+        │
+        ├── xingchiapi 模型 ──────────────► xcapi-gateway      127.0.0.1:3455
+        │                                     │ ① UA 伪装成 codex_cli_rs/0.50.0
+        │                                     │ ② 轮次折叠：老对话搬进 instructions（不丢内容）
+        │                                     │ ③ 超上下文预算时才摘要 / 截断（可配）
+        │                                     │ ④ 429/5xx/524/连接重置 自动重试
+        │                                     ▼
+        │                                   api.xingchiapi.com
+        │
+        └── Magpie auto/* 模型 ───────────► magpie bridge      127.0.0.1:3457
+                                              │ 同一套折叠 / 重试 / 缓存逻辑
+                                              ▼
+                                            Magpie 127.0.0.1:3425
 ```
+
+插件层另外做两件事：⑤ 给所有指向本网关的 DSH provider 补
+`streamIdleTimeoutMs: 1800000`（默认 300s，长推理会超时）；⑥ 给每个 agent 的
+`write` / `edit` / `apply_patch` / `pwsh` / `bash` 清洗空 `justification`。
+`config_watch.py` 每 3 秒检查 DSH / Codex 配置，发现被改回 `3425` 就重新改到 `3457`。
 
 | 情况 | 处理 | 是否有信息损失 |
 |---|---|---|
@@ -151,13 +162,16 @@ http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
 ## 限制（如实说明）
 
 - 上游那条限制本身没有被删掉，只是请求不再触发它；上游换口径就得跟着改。
-- 只保护**走网关**的流量。直连 `api.xingchiapi.com` 的客户端照旧撞墙。
+- 只保护**走网关**的流量。手动把 `baseURL` 改回直连地址的客户端照旧撞墙；插件和
+  `config_watch.py` 会自动修回，但前提是插件/监控进程在跑。
 - 折叠后老的工具调用是文本形态，内容完整但结构化语义弱化。
 - 流已经开始后再中断无法重试（只能靠客户端重发）。
-- Magpie 会周期性重写自己的配置，被改回时重跑一次 `gateway\install.ps1 -Magpie`。
+- Magpie 会周期性重写自己的配置；`config_watch.py` 会每 3 秒自动修回，不再需要手工重跑。
 - Codex 没有请求改写钩子，只能通过 `model_providers` 指过来；DSH 有真插件 API，
   Magpie 的接入点是它的模型注册表——三个客户端的扩展点不同，这是"一个插件"的边界。
 - 需要本机有 Python（网关是 Python 写的）。
+- 自动接管是**本机配置级**的：它改的是 `~/.dsh`、`~/.codex`、`~/.cache/magpie` 下的
+  provider 地址，不修改上游服务端，也不拦截其他机器的流量。
 
 ## 排查
 

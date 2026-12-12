@@ -584,8 +584,14 @@ def summarize_text(text, target_tokens, model, auth):
             "User-Agent": SPOOF_UA, "Accept": "text/event-stream"}
     for attempt in (1, 2):
         try:
-            conn = http.client.HTTPSConnection(UP_HOST, UP_PORT, timeout=300,
-                                               context=ssl.create_default_context())
+            _c = conf()
+            _uh = str(_c.get("up_host") or UP_HOST)
+            _up = int(_c.get("up_port") or UP_PORT)
+            if str(_c.get("up_scheme") or "https").lower() == "http":
+                conn = http.client.HTTPConnection(_uh, _up, timeout=300)
+            else:
+                conn = http.client.HTTPSConnection(_uh, _up, timeout=300,
+                                                   context=ssl.create_default_context())
             conn.request("POST", "/v1/responses",
                          body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                          headers=hdrs)
