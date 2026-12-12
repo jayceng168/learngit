@@ -30,7 +30,8 @@ dsh plugin --profile desktop add github:jayceng168/learngit
 拉起主网关；同时探测 Magpie 当前实际监听地址（`~/.config/magpie/gateway.json`，读不到时查
 Magpie 进程的实时监听端口），在它前面再起一个桥接网关，并把 DSH / Codex / Magpie 等客户端里
 指向 Magpie 旧地址的 `baseURL` 自动改到桥接地址。桥接端口首次安装时从空闲回环端口里选，
-以后保持不变；Magpie 换端口时，`config_watch.py` 会自动发现并同步桥接上游和所有客户端配置。
+平时保持不变；如果该端口被 Magpie 或其他进程占用，会自动改用新的空闲端口并同步所有客户端。
+Magpie 换端口时，`config_watch.py` 会自动发现并同步桥接上游和客户端配置。
 
 > 双上游：`xingchiapi → 主网关`，`Magpie 本机 → 桥接网关`。不管你在 DSH 里选的是
 > `xingchiapi` 的模型还是 Magpie 的 `auto/*` 模型，请求都会经过折叠网关，不会换个模型就漏。

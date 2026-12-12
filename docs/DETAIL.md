@@ -17,7 +17,8 @@
    `%LOCALAPPDATA%\xcapi-gateway-magpie`（首次安装时）。
 2. 主网关拉起并监听 `127.0.0.1:3455`（xingchiapi 上游）；Magpie 桥监听一个运行时选定的
    空闲回环端口，上游从 `~/.config/magpie/gateway.json` 发现（文件缺失或 PID 过期时，
-   退回到 Magpie 进程的实时监听端口）。
+   退回到 Magpie 进程的实时监听端口）。桥接端口若被 Magpie 或其他进程占用，会自动换到
+   新的空闲端口并记入 `known_bridge_ports`。
 3. 检测到 `~/.codex/config.toml` 就追加 `[model_providers.xcapi-gateway]`
    这一段（**不**改你当前的 `model_provider`，切不切由你决定）。
 4. 检测到 `~/.cache/magpie/models/*.json` 且上游仍直连星匣，就把 `base`
