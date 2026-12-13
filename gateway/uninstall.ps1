@@ -2,8 +2,8 @@
 <#
   xcapi-gateway uninstaller
   -------------------------
-  Stops the gateway, removes autostart and restores every file the installer patched
-  (DSH cordis.patch.yml / Codex config.toml / Magpie model json).
+  Stops the gateway, removes autostart and restores verified client backups.
+  Edited files and legacy backups require manual review.
 
   Usage:
     powershell -ExecutionPolicy Bypass -File uninstall.ps1
@@ -16,6 +16,7 @@ param(
   [switch]$KeepFiles
 )
 
+. (Join-Path $PSScriptRoot 'client_backup.ps1')
 $ErrorActionPreference = "Continue"
 function Say($m) { Write-Host $m }
 function Ok($m)  { Write-Host "   [ok]   $m" -ForegroundColor Green }
@@ -48,22 +49,9 @@ foreach ($name in @("xcapi-gateway.vbs", "xcapi-gateway-magpie.vbs", "xcapi-conf
 # 3. restore backups
 Say ""
 Say "== 3/3 restore patched files"
-$roots = @(
-  "$env:USERPROFILE\.dsh",
-  "$env:USERPROFILE\.codex",
-  "$env:USERPROFILE\.cache\magpie\models"
-)
-$restored = 0
-foreach ($root in $roots) {
-  if (-not (Test-Path $root)) { continue }
-  Get-ChildItem $root -Recurse -File -Filter "*.bak-gw" -ErrorAction SilentlyContinue | ForEach-Object {
-    $target = $_.FullName.Substring(0, $_.FullName.Length - 7)
-    Copy-Item $_.FullName $target -Force
-    Ok "restored $target"
-    $restored++
-  }
-}
-if ($restored -eq 0) { Skip "no .bak-gw backups found" }
+$roaming = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $env:USERPROFILE 'AppData\Roaming' }
+$restored = Restore-ClientBackups $env:USERPROFILE $roaming
+if ($restored -eq 0) { Skip "no verified backups needed restoration" }
 
 if (-not $KeepFiles) {
   foreach ($path in @($Dest, $MagpieDest)) {

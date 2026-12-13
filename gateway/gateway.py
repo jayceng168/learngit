@@ -20,11 +20,14 @@ xcapi 本地代理 (127.0.0.1:3455) —— 两件事：
 运行：python proxy.py    （由 run.py 守护，崩了 2 秒后自动重启）
 """
 import concurrent.futures
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
 import http.client
 import http.server
 import json
+import math
 import os
 import socket
 import ssl
@@ -1023,9 +1026,10 @@ def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None):
 class _FakeResp:
     """把已经读出来的响应体重新当成 response 用（重发失败/需要缓存时）。"""
 
-    def __init__(self, status, body, reason="Bad Request"):
+    def __init__(self, status, body, reason="Bad Request", retry_after=None):
         self.status = status
         self.reason = reason
+        self.retry_after = retry_after
         self._body = body or b""
         self._sent = False
 
@@ -1036,122 +1040,221 @@ class _FakeResp:
         return self._body
 
     def getheaders(self):
-        return [("Content-Type", "application/json")]
+        headers = [("Content-Type", "application/json")]
+        if self.retry_after:
+            headers.append(("Retry-After", self.retry_after))
+        return headers
 
 
-# SSE 的“正文已开始”信号：只要看到这些，就不能重试（否则会重复输出）。
-_SSE_CONTENT = (
-    b"response.output_text.delta",
-    b"response.function_call_arguments.delta",
-    b"response.reasoning_text.delta",
-    b"response.reasoning_summary_text.delta",
-    b"response.refusal.delta",
-    b"response.completed",
-)
-# 星匣在 HTTP 200 SSE 里返回的瞬时失败信号。
-_SSE_FAILURE = (
-    b"response.failed",
-    b"event: error",
-    b'"type":"error"',
-    b'"type": "error"',
-    b'"status":"failed"',
-    b'"status": "failed"',
-    b"upstream_error",
-    b"upstream service temporarily unavailable",
-)
+def _retry_wait(value, attempt, base_ms, max_ms):
+    """Accept delay seconds or an HTTP-date, bounded by the configured wait."""
+    value = (value or "").strip()
+    try:
+        delay = float(value)
+        if not math.isfinite(delay) or delay < 0:
+            raise ValueError
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(value)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delay = max(0, dt.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            delay = base_ms * (2 ** (attempt - 1)) / 1000.0
+    return min(max_ms / 1000.0, delay)
+
+
+# Only these public identifiers are safe to carry into synthetic errors/logs.
+# Never echo a provider message, request ID or an arbitrary code as a diagnostic.
+_PERMANENT = {
+    "insufficient_quota": 429, "quota_exceeded": 429, "billing_hard_limit_reached": 429,
+    "insufficient_balance": 402, "payment_required": 402, "invalid_api_key": 401,
+    "authentication_error": 401, "unauthorized": 401, "permission_denied": 403,
+    "permission_error": 403, "forbidden": 403, "model_not_found": 404,
+    "invalid_request_error": 400, "invalid_request": 400, "context_length_exceeded": 400,
+    "session_turn_limit_exceeded": 400, "content_filter": 400, "bad_request": 400,
+}
+_RATE = {"rate_limit_exceeded", "rate_limit_error", "rate_limited", "too_many_requests"}
+_TRANSIENT = {"upstream_error", "server_error", "internal_server_error", "overloaded_error",
+              "service_unavailable", "upstream_unavailable", "timeout", "request_timeout",
+              "upstream_timeout", "upstream_disconnect", "invalid_upstream_json",
+              "sse_prebuffer_limit", "upstream_connection_error"}
+
+
+def _error_code(obj, failed=False):
+    """Classify only error envelopes. The model's text can contain any error name."""
+    obj = obj if isinstance(obj, dict) else {}
+    response = obj.get("response")
+    response = response if isinstance(response, dict) else {}
+    err = response.get("error") or obj.get("error")
+    if not (failed or err or obj.get("type") in ("error", "response.failed") or
+            obj.get("status") == "failed" or response.get("status") == "failed"):
+        return None
+    fields = err if isinstance(err, dict) else obj
+    codes = [str(v or "").strip().lower() for v in
+             (fields.get("code"), fields.get("type"), obj.get("code"), err if isinstance(err, str) else None)]
+    for code in codes:
+        if code in _PERMANENT or code in _RATE:
+            return code
+    message = str(err if isinstance(err, str) else fields.get("message") or "").lower()
+    if any(key in message for key in ("insufficient_quota", "exceeded your current quota",
+                                      "insufficient quota", "额度已用尽", "余额不足")):
+        return "insufficient_quota"
+    if "rate limit" in message or "too many requests" in message:
+        return "rate_limit_exceeded"
+    for code in codes:
+        if code in _TRANSIENT:
+            return code
+    if any(key in message for key in ("temporarily unavailable", "service unavailable",
+                                      "upstream_error", "upstream service", "connection lost", "timed out")):
+        return "upstream_error"
+    return "upstream_rejected"
+
+
+def _failure_response(code, retry_after=None, status=None):
+    if code in _PERMANENT:
+        status = _PERMANENT[code]
+        message = "Upstream rejected this request (%s)" % code
+    elif code in _RATE:
+        status, message = 429, "Upstream rate limit reached"
+    else:
+        status = status or (504 if code == "upstream_timeout" else 502)
+        message = "Upstream failed before output (%s)" % code
+    body = json.dumps({"error": {"message": message, "code": code,
+                                 "type": code if code in _PERMANENT or code in _RATE else "upstream_error"}})
+    return _FakeResp(status, body.encode(), http.client.responses.get(status, "Upstream Error"),
+                     retry_after if code not in _PERMANENT else None)
+
+
+_SSE_CONTENT_TYPES = {
+    "response.output_text.delta",
+    "response.function_call_arguments.delta",
+    "response.reasoning_text.delta",
+    "response.reasoning_summary_text.delta",
+    "response.refusal.delta",
+    "response.completed",
+    "response.incomplete",
+    "response.output_text.done",
+    "response.function_call_arguments.done",
+    "response.output_item.done",
+}
 
 
 def _sse_verdict(buf):
-    """返回 wait / content / failure；只看完整 SSE event，防止正文里恰好出现错误字样误判。"""
+    """First complete content or error event wins, even within the same packet."""
     data = buf.replace(b"\r\n", b"\n")
     blocks = data.split(b"\n\n")
-    for block in blocks:
-        low = block.lower()
-        if any(x in low for x in _SSE_CONTENT):
+    # 末尾若未以空行结束，说明最后一个 SSE 事件可能仍未收全，留到下一包再判
+    complete_blocks = blocks if data.endswith(b"\n\n") else blocks[:-1]
+    for block in complete_blocks:
+        if not block.strip():
+            continue
+        event_name = ""
+        data_lines = []
+        for line in block.split(b"\n"):
+            if line.startswith(b":"):
+                continue
+            if line.startswith(b"event:"):
+                event_name = line[6:].strip().decode("utf-8", "replace").lower()
+            elif line.startswith(b"data:"):
+                data_lines.append(line[5:].lstrip(b" "))
+        payload = b"\n".join(data_lines).strip()
+        try:
+            obj = json.loads(payload) if payload else None
+        except (ValueError, RecursionError):
+            obj = None
+        code = _error_code(obj, event_name in ("error", "response.failed"))
+        if code:
+            return code
+        if payload == b"[DONE]" or event_name in _SSE_CONTENT_TYPES:
             return "content"
-        if any(x in low for x in _SSE_FAILURE):
-            return "failure"
+        if isinstance(obj, dict):
+            ev_type = str(obj.get("type") or "").lower()
+            if ev_type in _SSE_CONTENT_TYPES or ev_type.endswith(".delta"):
+                return "content"
+            if ev_type == "response.output_item.added" and isinstance(obj.get("item"), dict) and (
+                    obj["item"].get("type") == "function_call" or obj["item"].get("content")):
+                return "content"
+            choices = obj.get("choices")
+            if isinstance(choices, list):
+                for c in choices:
+                    if not isinstance(c, dict):
+                        continue
+                    if c.get("finish_reason") or c.get("text"):
+                        return "content"
+                    delta = c.get("delta") or c.get("message")
+                    if isinstance(delta, dict):
+                        for k in ("content", "tool_calls", "function_call",
+                                  "reasoning_content", "reasoning", "refusal"):
+                            if delta.get(k):
+                                return "content"
     return "wait"
 
 
-def _read_sse_prefix(r, max_bytes=1048576, max_seconds=360.0):
-    """在不向客户端写正文的前提下读取 SSE 开头，识别 200 响应里的 response.failed。"""
-    if not hasattr(r, "read1"):
-        return b"", "wait"
-    sock = None
+def _read_prefix(r, max_bytes, max_seconds, sse):
+    """Bound pre-output inspection by elapsed time and bytes, across short reads."""
+    read = getattr(r, "read1", None) or r.read
+    sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
+    old_timeout = sock.gettimeout() if sock is not None else None
+    deadline = time.monotonic() + max_seconds
+    buf = bytearray()
+    scanned = 0
+    # JSON needs one byte of lookahead to distinguish an exact fit from a
+    # legitimate large response. Never parse a partial document as a failure.
+    limit = max_bytes if sse else max_bytes + 1
     try:
-        sock = r.fp.raw._sock
-    except Exception:
-        sock = None
-    old_timeout = None
-    if sock is not None:
-        try:
-            old_timeout = sock.gettimeout()
-        except Exception:
-            pass
-    buf = b""
-    deadline = time.time() + max_seconds
-    try:
-        while len(buf) < max_bytes:
-            remaining = deadline - time.time()
+        while len(buf) < limit:
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                # 到了缓冲上限还没有任何正文：当作一次失败重试（此时客户端还没收到内容）。
-                return buf, "failure"
-            if sock is not None:
+                return b"", "upstream_timeout"
+            # HTTPResponse closes its socket on the last Content-Length byte.
+            if getattr(r, 'length', None) == 0:
+                chunk = b""
+            else:
+                if sock is not None:
+                    sock.settimeout(remaining if old_timeout is None else min(remaining, old_timeout))
+                chunk = read(min(65536, limit - len(buf)))
+            if not chunk:
+                if sse or not buf or getattr(r, "length", 0):
+                    return b"", "upstream_disconnect"
                 try:
-                    sock.settimeout(max(0.1, remaining))
-                except Exception:
-                    pass
-            try:
-                d = r.read1(65536)
-            except (socket.timeout, TimeoutError):
-                # 超时的 HTTPResponse 无法再读；返回 failure 让上层关闭连接并重试。
-                return buf, "failure"
-            if not d:
-                return buf, "eof"
-            buf += d
-            verdict = _sse_verdict(buf)
-            if verdict != "wait":
-                return buf, verdict
-        return buf, "wait"
+                    obj = json.loads(buf)
+                except (ValueError, RecursionError):
+                    return b"", "invalid_upstream_json"
+                return bytes(buf), _error_code(obj) or "content"
+            previous = len(buf)
+            buf.extend(chunk)
+            if sse:
+                # Inspect only newly completed events. A delimiter may straddle packets.
+                start = max(scanned, previous - 3)
+                end = max(buf.rfind(b"\n\n", start) + 2 if b"\n\n" in buf[start:] else 0,
+                          buf.rfind(b"\n\r\n", start) + 3 if b"\n\r\n" in buf[start:] else 0)
+                if end > scanned:
+                    verdict = _sse_verdict(bytes(buf[scanned:end]))
+                    if verdict != "wait":
+                        return bytes(buf), verdict
+                    scanned = end
+        if sse:
+            return b"", "sse_prebuffer_limit"
+        return bytes(buf), "passthrough"
+    except (socket.timeout, TimeoutError):
+        return b"", "upstream_timeout"
+    except (http.client.HTTPException, OSError):
+        return b"", "upstream_disconnect"
     finally:
-        if sock is not None and old_timeout is not None:
+        if sock is not None:
             try:
                 sock.settimeout(old_timeout)
-            except Exception:
-                pass
+            except OSError:
+                pass  # EOF may already have closed the socket.
 
 
-def _json_failure(data):
-    """判断 HTTP 200 JSON 响应是否其实是上游瞬时错误（而不是正常结果）。"""
-    try:
-        obj = json.loads(data.decode("utf-8", "replace"))
-    except Exception:
-        return False
-    if not isinstance(obj, dict):
-        return False
-    if obj.get("type") in ("response.failed", "error"):
-        return True
-    if str(obj.get("status") or "").lower() == "failed":
-        return True
-    err = obj.get("error")
-    if err:
-        txt = json.dumps(err, ensure_ascii=False).lower()
-        return any(k in txt for k in ("upstream_error", "upstream service",
-                                      "temporarily unavailable", "service unavailable",
-                                      "stream timed out", "connection lost"))
-    return False
+def _read_sse_prefix(r, max_bytes=1048576, max_seconds=360.0):
+    return _read_prefix(r, max_bytes, max_seconds, True)
 
 
-def _read_json_prefix(r, max_bytes=1048576):
-    """非流式响应也先读一小段：HTTP 200 + 错误 JSON 同样可以在转发前重试。"""
-    try:
-        data = r.read(max_bytes)
-    except Exception:
-        return b"", "wait"
-    if not data:
-        return b"", "eof"
-    return data, ("failure" if _json_failure(data) else "content")
+def _read_json_prefix(r, max_bytes=1048576, max_seconds=360.0):
+    return _read_prefix(r, max_bytes, max_seconds, False)
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -1186,7 +1289,9 @@ class H(http.server.BaseHTTPRequestHandler):
     def fwd(self):
         _p0 = self.path.split("?")[0].rstrip("/")
         if _p0 in ("/healthz", "/__gateway/health"):
-            msg = b'{"ok":true}'
+            msg = json.dumps({"ok": True, "service": "xcapi-gateway",
+                              "port": self.server.server_port,
+                              "up_port": int(conf().get("up_port") or UP_PORT)}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(msg)))
@@ -1244,157 +1349,86 @@ class H(http.server.BaseHTTPRequestHandler):
         # 此时还没向客户端写任何字节，重试对 DSH 完全透明。
         cfg = conf()
         tries = max(1, int(cfg.get("retry_attempts") or 3))
-        base_ms = max(0, int(cfg.get("retry_backoff_ms") or 1500))
-        max_ms = max(0, int(cfg.get("retry_max_wait_ms") or 30000))
-        retry_status = set(int(x) for x in (cfg.get("retry_status")
-                                            or [429, 500, 502, 503, 504, 520, 521, 522, 523, 524]))
-        conn = r = None
-        prefix = b""
+        base_ms = max(0, int(cfg["retry_backoff_ms"]))
+        max_ms = max(0, int(cfg["retry_max_wait_ms"]))
+        retry_status = set(map(int, cfg["retry_status"]))
+        max_bytes = max(1, int(cfg["stream_prebuffer_bytes"]))
+        max_secs = max(0.0, float(cfg["stream_prebuffer_ms"]) / 1000.0)
         retried = 0
-        final_failure = False
+        reduced = False
         t0 = time.time()
-        for attempt in range(1, tries + 1):
+        while True:
+            attempt = retried + 1
+            conn = r = None
             prefix = b""
+            ra = None
+            status = None
             try:
                 conn = up_conn(cfg)
                 conn.request(self.command, self.path, body=body or None, headers=hdrs)
                 r = conn.getresponse()
-            except Exception as e:
-                r = None
-                if attempt >= tries:
-                    log("!! upstream err %r (tried %d times)" % (e, attempt))
-                    msg = b'{"error":{"message":"proxy upstream error"}}'
-                    self.send_response(502)
-                    self.send_header("Content-Length", str(len(msg)))
-                    self.end_headers()
-                    self.wfile.write(msg)
-                    return
-                wait = min(max_ms, base_ms * (2 ** (attempt - 1))) / 1000.0
-                log("!! upstream err %r -> retry %d/%d in %.1fs" % (e, attempt, tries, wait))
-                retried = attempt
-                time.sleep(wait)
-                continue
-
-            if r.status in retry_status and attempt < tries:
-                ra = (r.getheader("Retry-After") or "").strip()
-                try:
-                    wait = min(max_ms, max(300.0, float(ra) * 1000.0)) / 1000.0
-                except Exception:
-                    wait = min(max_ms, base_ms * (2 ** (attempt - 1))) / 1000.0
-                try:
-                    detail = r.read()[:300].decode("utf-8", "replace")
-                except Exception:
-                    detail = ""
-                log("!! upstream %d %s %s -> retry %d/%d in %.1fs"
-                    % (r.status, r.reason, detail.replace("\n", " "), attempt, tries, wait))
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                retried = attempt
-                time.sleep(wait)
-                continue
-
-            # 星匣有时先回 200，再在 SSE 里发 response.failed / upstream_error。
-            # 此时客户端还没收到任何正文；把开头缓冲住，识别到失败就整请求重发。
-            ctype = ""
-            try:
+                status = r.status
                 ctype = (r.getheader("Content-Type") or "").lower()
-            except Exception:
-                pass
-            if r.status == 200 and "text/event-stream" in ctype and cfg.get("stream_retry_on_sse", True):
-                max_bytes = max(4096, int(cfg.get("stream_prebuffer_bytes") or 1048576))
-                max_secs = max(0.0, float(cfg.get("stream_prebuffer_ms") or 120000) / 1000.0)
-                try:
+                ra = r.getheader("Retry-After")
+                if status == 400 and trim_info and not reduced and self.command in ("POST", "PUT"):
+                    # One smaller context retry, then use the same pre-output checks.
+                    err = r.read(max_bytes + 1)
+                    if len(err) <= max_bytes and any(k in err.lower() for k in (
+                            b"context_length", b"maximum context", b"context window", b"too many tokens",
+                            b"input is too long", b"prompt is too long", b"exceeds the context")):
+                        try:
+                            body2, info2 = rewrite_body(body, self.path, budget_scale=0.55,
+                                                       auth=self.headers.get("Authorization"), session=_sess)
+                        except Exception:
+                            body2 = body
+                        if body2 != body:
+                            log("!! context overflow, retry with 0.55x budget")
+                            r.close()
+                            conn.close()
+                            body, trim_info, reduced = body2, info2 or trim_info, True
+                            hdrs["Content-Length"] = str(len(body))
+                            continue
+                    prefix = err
+                    break
+                if status in retry_status:
+                    # HTTP 429 can mean exhausted credit or a short rate limit.
+                    # Inspect structured errors even when 200-body retries are disabled.
+                    verdict = "upstream_error"
+                    if "json" in ctype or status == 429:
+                        prefix, verdict = _read_json_prefix(r, max_bytes, min(10.0, max_secs))
+                    if verdict not in _PERMANENT and verdict not in _RATE:
+                        if attempt == tries and verdict in ("content", "passthrough", "upstream_error", "upstream_rejected"):
+                            break
+                        verdict = "rate_limit_exceeded" if status == 429 else "upstream_error"
+                elif status == 200 and "text/event-stream" in ctype and cfg.get("stream_retry_on_sse", True):
                     prefix, verdict = _read_sse_prefix(r, max_bytes, max_secs)
-                except Exception as e:
-                    log("!! sse prefix err %r" % (e,))
-                    prefix, verdict = b"", "failure"
-                if verdict in ("failure", "eof") and attempt < tries:
-                    wait = min(max_ms, base_ms * (2 ** (attempt - 1))) / 1000.0
-                    log("!! upstream 200 SSE %s before output -> retry %d/%d in %.1fs"
-                        % (verdict, attempt, tries, wait))
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    retried = attempt
-                    time.sleep(wait)
-                    continue
-                if verdict in ("failure", "eof"):
-                    log("!! upstream 200 SSE %s before output (tried %d times)"
-                        % (verdict, attempt))
-                    final_failure = True
-            elif r.status == 200 and "application/json" in ctype and cfg.get("stream_retry_on_json", True):
-                max_bytes = max(4096, int(cfg.get("stream_prebuffer_bytes") or 1048576))
-                try:
-                    prefix, verdict = _read_json_prefix(r, max_bytes)
-                except Exception as e:
-                    log("!! json prefix err %r" % (e,))
-                    prefix, verdict = b"", "failure"
-                if verdict == "failure" and attempt < tries:
-                    wait = min(max_ms, base_ms * (2 ** (attempt - 1))) / 1000.0
-                    log("!! upstream 200 JSON %s before output -> retry %d/%d in %.1fs"
-                        % (verdict, attempt, tries, wait))
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    retried = attempt
-                    time.sleep(wait)
-                    continue
-                if verdict == "failure":
-                    log("!! upstream 200 JSON %s before output (tried %d times)"
-                        % (verdict, attempt))
-                    final_failure = True
-            break
-
-        if final_failure:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            r = _FakeResp(502, b'{"error":{"message":"proxy upstream failed before output","type":"upstream_error"}}',
-                          reason="Bad Gateway")
-
-        # 上下文超限时，缩小折叠预算重发一次（比整轮失败好）
-        if r.status == 400 and trim_info and self.command in ("POST", "PUT"):
-            err = b""
-            try:
-                err = r.read()
-            except Exception:
-                pass
-            low = err.lower()
-            if any(k in low for k in (b"context_length", b"maximum context", b"context window",
-                                      b"too many tokens", b"input is too long",
-                                      b"prompt is too long", b"exceeds the context")):
-                log("!! context overflow, retry with 0.55x budget: %s"
-                    % err[:200].decode("utf-8", "replace"))
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                try:
-                    body2, info2 = rewrite_body(body, self.path, budget_scale=0.55,
-                                                auth=self.headers.get("Authorization"), session=_sess)
-                except Exception as e:
-                    log("!! retry rewrite err %r" % (e,))
-                    body2, info2 = body, trim_info
-                if body2 != body:
-                    body = body2
-                    trim_info = info2 or trim_info
-                    hdrs["Content-Length"] = str(len(body))
-                    try:
-                        conn = up_conn(cfg)
-                        conn.request(self.command, self.path, body=body, headers=hdrs)
-                        r = conn.getresponse()
-                        log("<-- upstream %d %s (after retry)" % (r.status, r.reason))
-                    except Exception as e:
-                        log("!! retry upstream err %r" % (e,))
+                elif status == 200 and "json" in ctype and cfg.get("stream_retry_on_json", True):
+                    prefix, verdict = _read_json_prefix(r, max_bytes, max_secs)
                 else:
-                    r = _FakeResp(400, err)
-            else:
-                r = _FakeResp(r.status, err)
+                    break
+                if verdict in ("content", "passthrough"):
+                    break
+            except (socket.timeout, TimeoutError):
+                verdict = "upstream_timeout"
+            except (http.client.HTTPException, OSError, ValueError):
+                verdict = "upstream_connection_error"
+
+            # Nothing sent yet. Drop *all* buffered bytes before retry or replacement.
+            prefix = b""
+            if r is not None:
+                r.close()
+            if conn is not None:
+                conn.close()
+            retryable = verdict in _TRANSIENT or (verdict in _RATE and 429 in retry_status)
+            if not retryable or attempt >= tries:
+                log("!! upstream %s %s before output (attempt %d)" % (status, verdict, attempt))
+                r = _failure_response(verdict, ra, status if status in retry_status else None)
+                break
+            wait = _retry_wait(ra, attempt, base_ms, max_ms)
+            log("!! upstream %s %s before output -> retry %d/%d in %.2fs"
+                % (status, verdict, attempt, tries, wait))
+            retried += 1
+            time.sleep(wait)
 
         log("<-- upstream %d %s (ttfb %.1fs)" % (r.status, r.reason, time.time() - t0))
         self.send_response(r.status, r.reason)
@@ -1414,8 +1448,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 meter.feed(prefix)
                 self.wfile.write(b"%X\r\n%s\r\n" % (len(prefix), prefix))
                 self.wfile.flush()
+            read = getattr(r, "read1", None) or r.read
             while True:
-                d = r.read(4096)
+                d = read(4096)
                 if not d:
                     break
                 meter.feed(d)

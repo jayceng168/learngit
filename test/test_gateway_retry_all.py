@@ -13,6 +13,7 @@ import http.client
 import http.server
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,9 +23,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-GW = ROOT / "gateway" / "gateway.py"
-UP_PORT = 35111
-GW_PORT = 35112
+GW = Path(os.environ.get('XCAPI_TEST_GATEWAY', ROOT / 'gateway')) / 'gateway.py'
 counts = {}
 
 SSE_CREATED = (
@@ -66,6 +65,8 @@ class FakeUpstream(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def do_POST(self):
+        # Closing without consuming the body can reset the connection on Windows.
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
         case = self.headers.get("X-Test-Case") or ""
         n = counts.get(case, 0) + 1
         counts[case] = n
@@ -114,9 +115,9 @@ def wait_port(port, timeout=8.0):
     return False
 
 
-def request(case, stream=True):
+def request(port, case, stream=True):
     body = json.dumps({"model": "test-model", "input": "hi", "stream": stream}).encode()
-    conn = http.client.HTTPConnection("127.0.0.1", GW_PORT, timeout=30)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     conn.request("POST", "/v1/responses", body=body,
                  headers={"Content-Type": "application/json", "Content-Length": str(len(body)),
                           "X-Test-Case": case})
@@ -128,13 +129,25 @@ def request(case, stream=True):
 
 
 def main():
-    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", UP_PORT), FakeUpstream)
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    tmp = Path(tempfile.mkdtemp(prefix="xcapi-retry-all-"))
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeUpstream) as upstream, \
+            tempfile.TemporaryDirectory(prefix='xcapi-retry-all-') as tmp:
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        try:
+            run_cases(upstream.server_port, Path(tmp))
+        finally:
+            upstream.shutdown()
+
+
+def run_cases(up_port, tmp):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    script = tmp / 'gateway.py'
+    shutil.copyfile(GW, script)
     cfg = tmp / "gateway_config.json"
     cfg.write_text(json.dumps({
-        "listen_host": "127.0.0.1", "listen_port": GW_PORT,
-        "up_host": "127.0.0.1", "up_port": UP_PORT, "up_scheme": "http",
+        "listen_host": "127.0.0.1", "listen_port": port,
+        "up_host": "127.0.0.1", "up_port": up_port, "up_scheme": "http",
         "retry_attempts": 3, "retry_backoff_ms": 50, "retry_max_wait_ms": 1000,
         "retry_status": [429, 500, 502, 503, 504, 520, 521, 522, 523, 524],
         "stream_retry_on_sse": True, "stream_retry_on_json": True,
@@ -142,44 +155,45 @@ def main():
     }), encoding="utf-8")
     env = os.environ.copy()
     env["XCAPI_GATEWAY_CONFIG"] = str(cfg)
-    proc = subprocess.Popen([sys.executable, str(GW)], env=env,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    env['XCAPI_GATEWAY_PORT'] = str(port)
+    proc = subprocess.Popen([sys.executable, '-B', str(script)], env=env, cwd=tmp,
+                            stdout=subprocess.DEVNULL)
     try:
-        if not wait_port(GW_PORT):
+        if not wait_port(port) or proc.poll() is not None:
             raise RuntimeError("gateway did not listen")
         failures = []
 
-        status, headers, text = request("sse-fail-before")
+        status, headers, text = request(port, "sse-fail-before")
         print("sse-fail-before", status, headers.get("x-xcapi-retried"), "count", counts["sse-fail-before"])
         if not (status == 200 and "HELLO FROM RETRY" in text and "response.failed" not in text
                 and counts["sse-fail-before"] == 2 and headers.get("x-xcapi-retried") == "1"):
             failures.append("sse-fail-before")
 
-        status, headers, text = request("sse-fail-after")
+        status, headers, text = request(port, "sse-fail-after")
         print("sse-fail-after", status, headers.get("x-xcapi-retried"), "count", counts["sse-fail-after"])
         if not (status == 200 and "PARTIAL" in text and "response.failed" in text
                 and counts["sse-fail-after"] == 1 and not headers.get("x-xcapi-retried")):
             failures.append("sse-fail-after")
 
-        status, headers, text = request("json-fail", stream=False)
+        status, headers, text = request(port, "json-fail", stream=False)
         print("json-fail", status, headers.get("x-xcapi-retried"), "count", counts["json-fail"])
         if not (status == 200 and "JSON OK" in text and counts["json-fail"] == 2
                 and headers.get("x-xcapi-retried") == "1"):
             failures.append("json-fail")
 
-        status, headers, text = request("sse-ok")
+        status, headers, text = request(port, "sse-ok")
         print("sse-ok", status, headers.get("x-xcapi-retried"), "count", counts["sse-ok"])
         if not (status == 200 and "PLAIN OK" in text and counts["sse-ok"] == 1
                 and not headers.get("x-xcapi-retried")):
             failures.append("sse-ok")
 
-        status, headers, text = request("http503")
+        status, headers, text = request(port, "http503")
         print("http503", status, headers.get("x-xcapi-retried"), "count", counts["http503"])
         if not (status == 200 and "AFTER 503" in text and counts["http503"] == 2
                 and headers.get("x-xcapi-retried") == "1"):
             failures.append("http503")
 
-        status, headers, text = request("sse-always-fail")
+        status, headers, text = request(port, "sse-always-fail")
         print("sse-always-fail", status, headers.get("x-xcapi-retried"), "count", counts["sse-always-fail"])
         if not (status == 502 and "upstream_error" in text and counts["sse-always-fail"] == 3):
             failures.append("sse-always-fail")
@@ -191,9 +205,9 @@ def main():
         proc.terminate()
         try:
             proc.wait(timeout=3)
-        except Exception:
+        except subprocess.TimeoutExpired:
             proc.kill()
-        upstream.shutdown()
+            proc.wait()
 
 
 if __name__ == "__main__":

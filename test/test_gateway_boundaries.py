@@ -1,0 +1,150 @@
+"""Loopback-only regression tests. No live API, fixed ports or user configs."""
+import http.client
+import http.server
+import io
+import json
+import os
+import sys
+import threading
+import unittest
+from email.utils import formatdate
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, os.environ.get('XCAPI_TEST_GATEWAY', str(Path(__file__).resolve().parents[1] / 'gateway')))
+import gateway as gw
+
+JSON = 'application/json'
+SSE = 'text/event-stream'
+OK = (200, JSON, b'{"id":"ok"}')
+QUOTA = b'{"error":{"code":"insufficient_quota","message":"private diagnostic"}}'
+FAILED = b'event: response.failed\r\ndata: {"type":"response.failed","response":' + QUOTA + b'}\r\n\r\n'
+HEARTBEAT = b': ping\n\n'
+RATE = b'{"error":{"type":"rate_limit_error"}}'
+
+
+class Stub(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers['Content-Length']))
+        step = self.server.sequence[min(self.server.calls, len(self.server.sequence) - 1)]
+        self.server.calls += 1
+        status, mime, body, *extra = step
+        self.send_response(status)
+        self.send_header('Content-Type', mime)
+        self.send_header('Connection', 'close')
+        self.send_header('Content-Length', str(len(body) + (1 if extra == ['short'] else 0)))
+        if extra and extra[0] not in ('short', 'stall'):
+            self.send_header('Retry-After', extra[0])
+        self.end_headers()
+        if extra == ['stall']:
+            self.server.release.wait(3)
+            return
+        self.wfile.write(body)
+
+
+class Boundaries(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stub = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stub)
+        cls.stub.release = threading.Event()
+        cls.proxy = gw._Srv(('127.0.0.1', 0), gw.H)
+        cls.cfg = dict(gw.DEFAULTS, enabled=False, retry_attempts=3, retry_backoff_ms=0,
+                       retry_max_wait_ms=10, stream_prebuffer_ms=300, stream_prebuffer_bytes=256,
+                       up_host='127.0.0.1', up_port=cls.stub.server_port, up_scheme='http')
+        for mock in [patch.object(gw, 'conf', return_value=cls.cfg), patch.object(gw, 'log')]:
+            mock.start()
+            cls.addClassCleanup(mock.stop)
+        for srv in [cls.stub, cls.proxy]:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            cls.addClassCleanup(srv.server_close)
+            cls.addClassCleanup(srv.shutdown)
+        cls.addClassCleanup(cls.stub.release.set)
+
+    def send(self, sequence, expected, calls):
+        self.stub.calls = 0
+        self.stub.sequence = sequence
+        conn = http.client.HTTPConnection('127.0.0.1', self.proxy.server_port, timeout=5)
+        try:
+            conn.request('POST', '/v1/responses', b'{"model":"offline"}')
+            resp = conn.getresponse()
+            data = resp.read()
+            self.assertEqual((resp.status, self.stub.calls), (expected, calls), data[:500])
+            self.assertEqual(int(resp.getheader('X-Xcapi-Retried', '0')), calls - 1)
+            if expected != 200:
+                self.assertNotIn(b'private diagnostic', data)
+            self.assertNotIn('private diagnostic', str(gw.log.call_args_list))
+            return data, resp
+        finally:
+            conn.close()
+
+    def test_quota_once(self):
+        for step in [(200, SSE, HEARTBEAT + FAILED), (200, JSON, QUOTA), (429, JSON, QUOTA)]:
+            with self.subTest(step=step):
+                data, _ = self.send([step, OK], 429, 1)
+                self.assertEqual(json.loads(data)['error']['code'], 'insufficient_quota')
+
+    def test_permanent_and_unknown(self):
+        for code, status in [('invalid_api_key', 401), ('permission_denied', 403), ('invalid_request_error', 400), ('unknown-private-value', 502)]:
+            data, _ = self.send([(200, JSON, json.dumps({'error': {'code': code}}).encode()), OK], status, 1)
+            self.assertEqual(json.loads(data)['error']['code'], code if status != 502 else 'upstream_rejected')
+
+    def test_rate_limit_recovers_or_propagates(self):
+        for status in [200, 429]:
+            self.assertEqual(self.send([(status, JSON, RATE), OK], 200, 2)[0], OK[2])
+        data, resp = self.send([(200, SSE, b'data: ' + RATE + b'\n\n', '2')], 429, 3)
+        self.assertEqual(json.loads(data)['error']['code'], 'rate_limit_error')
+        self.assertEqual(resp.getheader('Retry-After'), '2')
+
+    def test_content_wins_in_packet(self):
+        for line in [b'{"choices":[{"delta":{"content":"upstream_error"}}]}',
+                     b'{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}',
+                     b'{"type":"response.output_text.delta","delta":"hi"}', b'[DONE]']:
+            body = b'data: ' + line + b'\n\n' + FAILED
+            self.assertEqual(self.send([(200, SSE, body)], 200, 1)[0], body)
+
+    def test_prefix_failures(self):
+        for step, code in [((200, JSON, b'{"broken":'), 'invalid_upstream_json'),
+                           ((200, JSON, b'{}', 'short'), 'upstream_disconnect'),
+                           ((200, JSON, b''), 'upstream_disconnect'),
+                           ((200, SSE, HEARTBEAT), 'upstream_disconnect'),
+                           ((200, SSE, HEARTBEAT * 32), 'sse_prebuffer_limit')]:
+            with self.subTest(code=code):
+                self.assertEqual(self.send([step, OK], 200, 2)[0], OK[2])
+                data, _ = self.send([step], 502, 3)
+                self.assertEqual(json.loads(data)['error']['code'], code)
+
+    def test_json_timeout(self):
+        self.assertEqual(self.send([(200, JSON, b'{}', 'stall'), OK], 200, 2)[0], OK[2])
+
+    def test_large_json_and_exact_fit(self):
+        for size in (256, 257, 78000):
+            body = b'{"text":"' + b'a' * (size - 11) + b'"}'
+            self.assertEqual(self.send([(200, JSON, body)], 200, 1)[0], body)
+
+    def test_short_reads(self):
+        class Bytes(io.BytesIO):
+            def read1(self, n):
+                return self.read(1)
+        self.assertEqual(gw._read_sse_prefix(Bytes(HEARTBEAT + FAILED))[1], 'insufficient_quota')
+        self.assertEqual(gw._sse_verdict(FAILED[:-1]), 'wait')
+        self.assertEqual(gw._read_json_prefix(Bytes(OK[2])), (OK[2], 'content'))
+        self.assertEqual(gw._read_sse_prefix(Bytes(HEARTBEAT + FAILED), len(HEARTBEAT))[1], 'sse_prebuffer_limit')
+
+    def test_retry_after(self):
+        with patch.object(gw.time, 'time', return_value=1700000000):
+            for raw, expected in [('2.5', 2.5), (formatdate(1700000007, usegmt=True), 7),
+                                  (formatdate(1699999999, usegmt=True), 0), ('bad', 3), ('nan', 3), ('900', 30)]:
+                self.assertEqual(gw._retry_wait(raw, 2, 1500, 30000), expected)
+        with patch.object(gw, '_retry_wait', wraps=gw._retry_wait) as compute:
+            value = formatdate(1700000007, usegmt=True)
+            self.send([(503, 'text/plain', b'busy', value), OK], 200, 2)
+            self.assertEqual(compute.call_args.args[0], value)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

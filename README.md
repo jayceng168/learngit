@@ -31,7 +31,9 @@ dsh plugin --profile desktop add github:jayceng168/learngit
 Magpie 进程的实时监听端口），在它前面再起一个桥接网关，并把 DSH / Codex / Magpie 等客户端里
 指向 Magpie 旧地址的 `baseURL` 自动改到桥接地址。桥接端口首次安装时从空闲回环端口里选，
 平时保持不变；如果该端口被 Magpie 或其他进程占用，会自动改用新的空闲端口并同步所有客户端。
-Magpie 换端口时，`config_watch.py` 会自动发现并同步桥接上游和客户端配置。
+Magpie 换端口时，`config_watch.py` 会自动发现并同步桥接上游。桥接监听端口变化时，
+守护进程只重启自己启动的网关子进程。新端口的 `/healthz` 必须返回匹配的服务名、监听端口和上游端口，
+插件和监视器才会更新客户端地址；这项检查不代表上游模型一定可用。
 
 > 双上游：`xingchiapi → 主网关`，`Magpie 本机 → 桥接网关`。不管你在 DSH 里选的是
 > `xingchiapi` 的模型还是 Magpie 的 `auto/*` 模型，请求都会经过折叠网关，不会换个模型就漏。
@@ -70,7 +72,11 @@ powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All -DryRun    # �
 powershell -ExecutionPolicy Bypass -File gateway\install.ps1 -All -Restart   # 升级代码后强制重启网关
 ```
 
-不带 `-Restart` 时，已经健康的网关不会被中断（保护正在工作的会话）；升级代码后需要重启时再加这个开关。
+`-Restart` 用于重启主网关。升级已有部署时，需在没有进行中请求时重新启动更新过的网关、守护进程和监视器，单纯复制文件不会替换运行中的代码。
+
+卸载前先禁用 DSH 插件，避免后台再次改写。客户端首次改写前保留 `*.bak-gw`；
+卸载脚本只自动还原备份和当前文件均与 `*.bak-gw.sha256` 记录相符的已知配置。
+手改过、备份已变化或缺少记录的旧配置会跳过并提示，请手动比对备份，确认地址不再指向已停用的网关。
 
 ## 仓库结构
 
@@ -168,13 +174,16 @@ http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
 
 ## 上游瞬时错误重试
 
-网关会对以下情况整请求重试（`retry_attempts`，默认 3 次，指数退避）：
+下面的瞬时故障可在输出前重试（`retry_attempts` 默认共 3 次，含首次）。`Retry-After` 支持秒数和 HTTP 日期，缺失或无效时用指数退避，等待时间不超过 `retry_max_wait_ms`。
 
-- HTTP `429` / `5xx` / `520`–`524`
+- HTTP 临时限流 `429` 和 `retry_status` 中配置的服务端错误
 - 连接重置、读超时、TLS 握手超时
-- **HTTP 200 的 SSE 开头**是 `response.failed` / `upstream_error`（例如 `Upstream service temporarily unavailable`），且客户端尚未收到任何正文
+- **HTTP 200 的 SSE 开头**出现 `response.failed` 等事件，且错误属于临时故障（如 `upstream_error`）
 - **HTTP 200 的 JSON** 是 `{"error":{"type":"upstream_error"...}}`
 
+已识别的额度不足、鉴权失败、权限不足等错误不会重复请求。例如，输出前的 `insufficient_quota` 返回 HTTP 429 和该错误码，而不是笼统的 502。网关生成的错误不会复制上游诊断原文。
+
+SSE 和 JSON 预读超时、断流、限额内 JSON 无效或 SSE 达到字节上限仍无正文，均按临时故障处理。超过上限的大 JSON 不做完整校验，按原字节转发。
 SSE 开头会缓冲到第一次出现正文事件（`response.output_text.delta`、`response.function_call_arguments.delta` 等）为止；
 一旦出现正文立即转发。之后才发生的失败不会重试，避免重复输出或重复执行工具调用。
 
@@ -182,8 +191,8 @@ SSE 开头会缓冲到第一次出现正文事件（`response.output_text.delta`
 |---|---|---|
 | `stream_retry_on_sse` | `true` | 是否对 HTTP 200 SSE 开头的 `response.failed` 重试 |
 | `stream_retry_on_json` | `true` | 是否对 HTTP 200 JSON 的错误对象重试 |
-| `stream_prebuffer_ms` | `360000` | SSE 缓冲等待上限（毫秒）；默认 6 分钟，覆盖上游约 5.5 分钟才报 `Upstream response stream timed out` |
-| `stream_prebuffer_bytes` | `1048576` | SSE 开头最多缓冲的字节数 |
+| `stream_prebuffer_ms` | `360000` | 每次 HTTP 200 SSE / JSON 响应的预读等待上限（毫秒） |
+| `stream_prebuffer_bytes` | `1048576` | SSE / JSON 预读上限；JSON 最多额外读 1 字节以区分刚好读完和超限 |
 
 ## 限制（如实说明）
 

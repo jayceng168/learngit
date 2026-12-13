@@ -85,8 +85,9 @@ if (-not $DryRun) {
   }
 }
 
-$discovery = Get-Discovery $python
+$fixedUpstream = [bool]$Upstream
 if (-not $Upstream) {
+  $discovery = Get-Discovery $python
   if ($discovery -and $discovery.upstream) {
     $Upstream = [string]$discovery.upstream
   } else {
@@ -96,9 +97,9 @@ if (-not $Upstream) {
 }
 
 try { $u = [Uri]$Upstream } catch { Warn "invalid upstream: $Upstream"; return }
-$magpiePort = if ($discovery -and $discovery.port) { [int]$discovery.port } else { $u.Port }
-$magpieHost = if ($discovery -and $discovery.host) { [string]$discovery.host } else { $u.Host }
-$magpieScheme = if ($discovery -and $discovery.scheme) { [string]$discovery.scheme } else { $u.Scheme }
+$magpiePort = $u.Port
+$magpieHost = $u.Host
+$magpieScheme = $u.Scheme
 
 # Prefer the existing bridge port if it is still healthy; otherwise let the OS
 # choose a free loopback port.  This is our own port, not Magpie's.
@@ -157,6 +158,7 @@ if (Test-Path $statePath) {
 if (-not ($knownMagpiePorts -contains $magpiePort)) { $knownMagpiePorts += $magpiePort }
 if (-not ($knownBridgePorts -contains $Port)) { $knownBridgePorts += $Port }
 $state = [ordered]@{
+  fixed_upstream = $fixedUpstream
   bridge_port = $Port
   magpie_port = $magpiePort
   magpie_host = $magpieHost
@@ -168,7 +170,7 @@ $state = [ordered]@{
   known_bridge_ports = @($knownBridgePorts)
 }
 Write-Utf8 $statePath ($state | ConvertTo-Json -Depth 6)
-Ok "magpie bridge config: 127.0.0.1:$Port -> $Upstream (discovered, no fixed upstream port)"
+Ok "magpie bridge config: 127.0.0.1:$Port -> $Upstream"
 
 $startup = [Environment]::GetFolderPath("Startup")
 $vbs = Join-Path $startup "xcapi-gateway-magpie.vbs"

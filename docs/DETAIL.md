@@ -23,13 +23,14 @@
    这一段（**不**改你当前的 `model_provider`，切不切由你决定）。
 4. 检测到 `~/.cache/magpie/models/*.json` 且上游仍直连星匣，就把 `base`
    改到主网关（Magpie 是路由层，这是它的接入点）。
-5. 所有被改过的文件都留一份 `*.bak-gw`。
+5. 首次改写客户端文件前保留 `*.bak-gw`。插件、安装脚本和监视器共用 `*.bak-gw.sha256`，记录原始备份和最近一次可验证写入的摘要。卸载时对不上就跳过，不覆盖后续编辑。
 
 插件会在启动时及每 5 秒把 DSH / Codex 等客户端里指向 Magpie 旧地址的 `baseURL`
 改到当前桥接地址；独立进程 `config_watch.py` 也会每 3 秒做同样的事。Magpie 换端口时，
-watcher 会更新 `bridge_state.json`、桥接的 `gateway_config.json` 和所有已知客户端配置，
-并把旧端口记入历史列表，避免旧配置被漏掉。直接写 `https://api.xingchiapi.com` 的
-客户端配置会改到主网关。
+监视器会更新 `bridge_state.json` 和桥接的 `gateway_config.json`，并记录最近的旧端口。
+上游端口可热更新；监听端口变化会让 `run.py` 重启自己的子进程。
+插件每次刷新都重新读取端口；仅在 `/healthz` 的服务名、监听端口和上游端口匹配后才切换路由。
+直接写 `https://api.xingchiapi.com` 的客户端配置由监视器在主网关检查通过后改到主网关。
 
 ## 三条处理路径
 
@@ -39,15 +40,15 @@ watcher 会更新 `bridge_state.json`、桥接的 `gateway_config.json` 和所�
 | 单轮就超长 | 分窗调模型摘要，结果按窗口缓存 | 摘要，可回溯原文 |
 | 还是超 | 截断 | 有损，最后手段 |
 
-另外对以下情况自动重试 3 次（1.5s 起指数退避）：
+以下情况默认最多尝试 3 次（含首次）；优先解析 `Retry-After` 的秒数或 HTTP 日期，否则从 1.5 秒开始指数退避，单次等待默认不超过 30 秒：
 
-- HTTP `429` / `5xx` / `520`–`524`、连接重置、读超时、TLS 握手超时。
+- HTTP 临时限流 `429`、配置的 `5xx`、连接重置、读超时、TLS 握手超时。
 - **HTTP 200 的 SSE 开头**是 `response.failed` / `upstream_error`：向客户端写任何正文之前先缓冲，
-  识别到失败就整请求重发；看到 `response.output_text.delta` 等正文事件立即放行。缓冲上限默认
+  识别到瞬时失败才重发；看到 `response.output_text.delta` 等正文事件立即放行。缓冲上限默认
   6 分钟 / 1 MB（`stream_prebuffer_ms` / `stream_prebuffer_bytes`）。
 - **HTTP 200 的 JSON** 是 `{"error":{"type":"upstream_error"...}}`：同样整请求重发。
 
-正文已经开始输出后再失败不重试，避免重复文本或重复执行工具调用。
+已识别的额度耗尽、鉴权或权限错误不会重试。预读超时、断流、SSE 只见心跳就达到上限或限额内 JSON 不完整时，按瞬时失败处理；过大的 JSON 原样转发。正文已经开始输出后再失败不重试，避免重复文本或重复执行工具调用。
 
 ## 限制
 

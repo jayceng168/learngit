@@ -87,7 +87,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -All -DryRun
 5. **Magpie**：把 `~/.cache/magpie/models/*.json` 里 `"base": "https://api.xingchiapi.com/v1"` 换成网关地址
 6. 启动网关并探活 `GET /healthz`
 
-所有被改的文件都留 `*.bak-gw` 备份；`uninstall.ps1` 会原样还原。
+首次改写客户端配置前保留 `*.bak-gw` 备份。`*.bak-gw.sha256` 存储备份和最近可验证写入的 SHA-256 摘要。
 
 ### 回滚
 
@@ -95,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -All -DryRun
 powershell -ExecutionPolicy Bypass -File uninstall.ps1
 ```
 
-停进程、删自启、还原所有 `*.bak-gw`，最后删掉 `%LOCALAPPDATA%\xcapi-gateway`（`-KeepFiles` 可保留）。
+若启用了 DSH 插件，请先禁用它。脚本停止网关和监视器、删除自启，再对已知客户端配置逐个校验并还原。手动改动、备份不符、缺少校验记录或文件已删除时会跳过并提示，请自行对照备份检查路由。最后删除主网关和桥接运行目录（`-KeepFiles` 可保留）。
 
 ---
 
@@ -117,10 +117,11 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1
 | `overflow_mode` | `summarize` | 超预算时先摘要；设 `truncate` 直接截断 |
 | `summary_window_tokens` / `summary_ratio` / `summary_keep_ratio` | `120000` / `0.06` / `0.45` | 摘要窗口、压缩比、保留比 |
 | `chat_enabled` / `chat_unit_limit` | `true` / `85` | `/v1/chat/completions` 的折叠开关与阈值 |
-| `retry_attempts` / `retry_backoff_ms` / `retry_max_wait_ms` | `3` / `1500` / `30000` | 重试次数与退避 |
-| `retry_status` | `[429,500,502,503,504,520,521,522,523,524]` | 触发重试的状态码 |
+| `retry_attempts` / `retry_backoff_ms` / `retry_max_wait_ms` | `3` / `1500` / `30000` | 总尝试次数、退避初值、单次等待上限；支持秒数和 HTTP 日期两种 `Retry-After` |
+| `retry_status` | `[429,500,502,503,504,520,521,522,523,524]` | 候选状态码；识别到额度耗尽等永久错误时不重试 |
+| `stream_prebuffer_ms` / `stream_prebuffer_bytes` | `360000` / `1048576` | HTTP 200 SSE、JSON 的预读时间和字节上限；SSE 无正文超限按故障处理，大 JSON 原样转发 |
 
-改完配置**不用重启**：每次请求都会重新读。
+每次请求都会重新读取上游和重试配置。修改监听端口时，`run.py` 会重启它管理的网关子进程；变更监听地址或升级程序代码需另行重启。
 
 ---
 

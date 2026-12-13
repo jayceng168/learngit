@@ -43,13 +43,7 @@ function Skip($m) { Write-Host "   [skip] $m" -ForegroundColor DarkGray }
 function Warn($m) { Write-Host "   [warn] $m" -ForegroundColor Yellow }
 function Fail($m) { Write-Host "   [fail] $m" -ForegroundColor Red }
 
-function Backup($path) {
-  $bak = "$path.bak-gw"
-  if (-not (Test-Path $bak)) {
-    Copy-Item $path $bak -Force
-    Ok "backup -> $(Split-Path -Leaf $bak)"
-  }
-}
+. (Join-Path $Here 'client_backup.ps1')
 
 function Write-Utf8($path, $text) {
   [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
@@ -62,7 +56,9 @@ function GatewayUrl { "http://127.0.0.1:$Port/v1" }
 # Raise it for every provider whose baseURL points at this gateway.
 function Set-StreamIdleTimeout($path, $TargetPort = $Port) {
   if (-not (Test-Path $path)) { return 0 }
-  $lines = @(Get-Content $path)
+  $original = [IO.File]::ReadAllText($path)
+  $newline = if ($original.Contains("`r`n")) { "`r`n" } else { "`n" }
+  $lines = $original -split "`r?`n"
   $out = New-Object System.Collections.Generic.List[string]
   $changed = 0
   for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -99,8 +95,7 @@ function Set-StreamIdleTimeout($path, $TargetPort = $Port) {
   if ($changed -gt 0) {
     if ($DryRun) { Say "   would set streamIdleTimeoutMs: 1800000 in $path" }
     else {
-      Backup $path
-      Set-Content -Path $path -Value $out -Encoding UTF8
+      Save-ClientText $path $original ($out -join $newline)
       Ok "$path : streamIdleTimeoutMs -> 1800000 ($changed)"
     }
   }
@@ -181,7 +176,9 @@ else {
   $files = @(Get-ChildItem "$env:USERPROFILE\.dsh\profiles\*\cordis.patch.yml" -ErrorAction SilentlyContinue)
   if (-not $files) { Skip "no cordis.patch.yml found" }
   foreach ($f in $files) {
-    $lines = Get-Content $f.FullName
+    $original = [IO.File]::ReadAllText($f.FullName)
+    $newline = if ($original.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = $original -split "`r?`n"
     $changed = 0
     for ($i = 0; $i -lt $lines.Count; $i++) {
       if ($lines[$i] -match '^(\s*)baseURL:\s*(\S+)\s*$') {
@@ -197,8 +194,7 @@ else {
     if ($changed -eq 0) { Skip "$($f.FullName): baseURL already gateway" }
     elseif ($DryRun) { Say "   would patch $changed baseURL line(s) in $($f.FullName)" }
     else {
-      Backup $f.FullName
-      Set-Content -Path $f.FullName -Value $lines -Encoding UTF8
+      Save-ClientText $f.FullName $original ($lines -join $newline)
       Ok "$($f.FullName): $changed provider(s) -> $(GatewayUrl)"
     }
     Set-StreamIdleTimeout $f.FullName | Out-Null
@@ -214,7 +210,7 @@ else {
   $toml = "$env:USERPROFILE\.codex\config.toml"
   if (-not (Test-Path $toml)) { Skip "config.toml not found" }
   else {
-    $text = Get-Content $toml -Raw
+    $text = [IO.File]::ReadAllText($toml)
     $block = @"
 
 [model_providers.xcapi-gateway]
@@ -227,7 +223,12 @@ env_key = "XINGCHIAPI_API_KEY"
     $hasBlock = $text -match '(?m)^\[model_providers\.xcapi-gateway\]'
     if (-not $hasBlock) {
       if ($DryRun) { Say "   would append [model_providers.xcapi-gateway]" }
-      else { Backup $toml; $text = $text.TrimEnd() + $block; Set-Content $toml $text -Encoding UTF8; Ok "added [model_providers.xcapi-gateway]" }
+      else {
+        $next = $text.TrimEnd() + "`n" + $block
+        Save-ClientText $toml $text $next
+        $text = $next
+        Ok "added [model_providers.xcapi-gateway]"
+      }
     } else { Skip "provider block already present" }
 
     if ($SwitchCodex) {
@@ -242,8 +243,7 @@ env_key = "XINGCHIAPI_API_KEY"
       if ($done -eq 0) { Warn "no top-level model/model_provider line found; set them by hand" }
       elseif ($DryRun) { Say "   would switch model_provider -> xcapi-gateway, model -> $CodexModel" }
       else {
-        Backup $toml
-        Set-Content $toml ($arr -join "`n") -Encoding UTF8
+        Save-ClientText $toml $text ($arr -join "`n")
         Ok "model_provider -> xcapi-gateway, model -> $CodexModel"
       }
     } else {
@@ -261,14 +261,13 @@ else {
   else {
     $old = "${UpScheme}://$UpHost/v1"
     $new = GatewayUrl
-    $hits = @(Get-ChildItem $modelsDir -Filter "*.json" | Where-Object { (Get-Content $_.FullName -Raw) -like "*$old*" })
+    $hits = @(Get-ChildItem $modelsDir -File -Filter "*.json" | Where-Object { [IO.File]::ReadAllText($_.FullName).Contains($old) })
     if (-not $hits) { Skip "no model file references $old" }
     foreach ($f in $hits) {
       if ($DryRun) { Say "   would rewrite base in $($f.Name)" }
       else {
-        Backup $f.FullName
-        $t = Get-Content $f.FullName -Raw
-        Set-Content $f.FullName ($t.Replace($old, $new)) -Encoding UTF8 -NoNewline
+        $t = [IO.File]::ReadAllText($f.FullName)
+        Save-ClientText $f.FullName $t ($t.Replace($old, $new))
         Ok "$($f.Name): $old -> $new"
       }
     }
@@ -332,5 +331,4 @@ else {
 
 Say ""
 Say "done. rollback: powershell -ExecutionPolicy Bypass -File `"$Here\uninstall.ps1`""
-
 

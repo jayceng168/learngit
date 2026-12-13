@@ -9,7 +9,8 @@
 // Everything here is best effort and idempotent: a missing client, a locked
 // file or a dead Python must never take the harness down with it.
 
-import { spawn, execFileSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
@@ -89,37 +90,27 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-// Stop whatever owns the port so a newly copied gateway.py actually takes
-// effect. Only used when ensureFiles() reports a code change at boot: a fresh
-// DSH start has no in-flight request of its own, and leaving the old process
-// alive would silently keep running the previous version.
-function stopPort(port) {
-  let stopped = 0
-  try {
-    const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', windowsHide: true })
-    const pids = new Set()
-    for (const line of out.split(/\r?\n/)) {
-      if (!/LISTENING/i.test(line)) continue
-      if (!new RegExp(`:${port}\\s`).test(line)) continue
-      const tail = line.trim().split(/\s+/).pop()
-      if (/^\d+$/.test(tail) && tail !== '0') pids.add(tail)
-    }
-    for (const pid of pids) {
-      try { execFileSync('taskkill', ['/PID', pid, '/F'], { stdio: 'ignore', windowsHide: true }); stopped++ } catch { /* already gone */ }
-    }
-  } catch { /* netstat unavailable: leave it to the health path */ }
-  return stopped
-}
-
-function health(port, timeout = 1200) {
+// Only the supervisor may stop its own child. A busy port is not proof of ownership.
+function health(port, upstreamPort, timeout = 1200) {
   return new Promise((resolve) => {
     const req = http.get({ host: '127.0.0.1', port, path: '/healthz', timeout }, (res) => {
       let body = ''
       res.setEncoding('utf8')
-      res.on('data', (c) => { body += c })
-      res.on('end', () => resolve(res.statusCode === 200 && /"ok"\s*:\s*true/.test(body)))
+      res.on('error', () => resolve(false))
+      res.on('data', (c) => {
+        body += c
+        if (body.length > 4096) { res.destroy(); resolve(false) }
+      })
+      res.on('end', () => {
+        try {
+          const info = JSON.parse(body)
+          resolve(res.statusCode === 200 && info.ok === true && info.service === 'xcapi-gateway' &&
+            info.port === port && info.up_port === upstreamPort)
+        } catch { resolve(false) }
+      })
     })
-    req.on('timeout', () => { req.destroy(); resolve(false) })
+    const deadline = setTimeout(() => { req.destroy(); resolve(false) }, timeout)
+    req.on('close', () => clearTimeout(deadline))
     req.on('error', () => resolve(false))
   })
 }
@@ -141,7 +132,7 @@ function findPythonw(explicit) {
   return 'pythonw.exe'
 }
 
-function ensureFiles(dest) {
+function ensureFiles(dest, port) {
   fs.mkdirSync(dest, { recursive: true })
   const copied = []
   for (const name of FILES) {
@@ -150,7 +141,13 @@ function ensureFiles(dest) {
     const dst = path.join(dest, name)
     // User settings are written once and then owned by the user; code is kept in
     // sync with the bundle so an upgrade actually takes effect.
-    if (name === 'gateway_config.json' && fs.existsSync(dst)) continue
+    if (name === 'gateway_config.json') {
+      if (!fs.existsSync(dst)) {
+        writeJson(dst, { ...readJson(src), listen_port: port })
+        copied.push(name)
+      }
+      continue
+    }
     let same = false
     try {
       same = fs.statSync(src).size === fs.statSync(dst).size &&
@@ -165,13 +162,37 @@ function ensureFiles(dest) {
 }
 
 function readJson(file) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return null }
+  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } catch { return null }
+}
+
+function writeJson(file, value) {
+  const temp = `${file}.${process.pid}.tmp`
+  fs.writeFileSync(temp, JSON.stringify(value, null, 2))
+  fs.renameSync(temp, file)
+}
+
+// All three writers share the same first-backup and last-write receipt.
+function saveClientText(file, original, updated) {
+  const digest = value => createHash('sha256').update(value).digest('hex')
+  const raw = Buffer.from(original)
+  const backup = file + '.bak-gw'
+  const record = backup + '.sha256'
+  if (!fs.readFileSync(file).equals(raw)) throw new Error('unreadable UTF-8 or concurrent edit')
+  if (!fs.existsSync(backup)) fs.writeFileSync(backup, raw, { flag: 'wx' })
+  const first = digest(fs.readFileSync(backup))
+  const before = digest(raw)
+  const previous = fs.existsSync(record) ? fs.readFileSync(record, 'ascii').trim() : ''
+  const trusted = first === before || previous === `${first} ${before}`
+  if (!fs.readFileSync(file).equals(raw)) throw new Error('concurrent edit')
+  if (!trusted) fs.writeFileSync(record, 'modified')
+  fs.writeFileSync(file, updated)
+  if (trusted) fs.writeFileSync(record, `${first} ${digest(updated)}`)
 }
 
 // Magpie's local endpoint is a different upstream from xingchiapi.
 // A second gateway instance in front of it keeps those models under the same
 // turn limit, so DSH / Codex / Magpie all go through one protection layer.
-function ensureBridgeFiles(dest, port, upstream, log = () => {}) {
+function ensureBridgeFiles(dest, port, upstream) {
   fs.mkdirSync(dest, { recursive: true })
   const copied = []
   for (const name of BRIDGE_FILES) {
@@ -189,18 +210,16 @@ function ensureBridgeFiles(dest, port, upstream, log = () => {}) {
     }
   }
   const cfgPath = path.join(dest, 'gateway_config.json')
-  const base = readJson(cfgPath) || readJson(path.join(PAYLOAD, 'gateway_config.json')) || {}
-  try {
-    const u = new URL(upstream)
-    base.listen_port = port
-    base.up_scheme = u.protocol.replace(':', '')
-    base.up_host = u.hostname
-    base.up_port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
-    fs.writeFileSync(cfgPath, JSON.stringify(base, null, 2))
-    if (!copied.includes('gateway_config.json')) copied.push('gateway_config.json')
-  } catch (e) {
-    log(`magpie bridge config: ${e && e.message ? e.message : e}`)
-  }
+  const base = readJson(fs.existsSync(cfgPath) ? cfgPath : path.join(PAYLOAD, 'gateway_config.json'))
+  if (!base) throw new Error('cannot read bridge config')
+  const u = new URL(upstream)
+  base.listen_host = '127.0.0.1'
+  base.listen_port = port
+  base.up_scheme = u.protocol.replace(':', '')
+  base.up_host = u.hostname
+  base.up_port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
+  writeJson(cfgPath, base)
+  copied.push('gateway_config.json')
   return copied
 }
 
@@ -219,7 +238,7 @@ function discoverMagpieUpstream() {
     let host = u.hostname
     if (!host || host === '0.0.0.0' || host === '::') host = '127.0.0.1'
     return {
-      upstream: `http://${host}:${u.port}`,
+      upstream: `${u.protocol}//${host}:${u.port}`,
       port: Number(u.port),
       host,
       scheme: u.protocol.replace(':', '') || 'http'
@@ -246,22 +265,13 @@ function rewriteLocalMagpieUrls(file, oldPort, port, log = () => {}) {
   let text
   try { text = fs.readFileSync(file, 'utf8') } catch { return 0 }
   if (!oldPort || !port || Number(oldPort) === Number(port)) return 0
-  const olds = [
-    `http://127.0.0.1:${oldPort}`,
-    `http://localhost:${oldPort}`
-  ]
   const next = `http://127.0.0.1:${port}`
-  let updated = text
   let count = 0
-  for (const old of olds) {
-    const hits = updated.split(old).length - 1
-    if (hits > 0) { updated = updated.split(old).join(next); count += hits }
-  }
+  const pattern = new RegExp(`http://(?:127\\.0\\.0\\.1|localhost):${oldPort}(?![\\w.:@-])`, 'g')
+  const updated = text.replace(pattern, () => { count++; return next })
   if (!count) return 0
   try {
-    const bak = file + '.bak-gw'
-    if (!fs.existsSync(bak)) fs.writeFileSync(bak, text)
-    fs.writeFileSync(file, updated)
+    saveClientText(file, text, updated)
     log(`magpie route: ${file} -> ${next} (${count})`)
     return 1
   } catch (e) {
@@ -270,21 +280,25 @@ function rewriteLocalMagpieUrls(file, oldPort, port, log = () => {}) {
   }
 }
 
-function readKnownMagpiePorts(dest) {
-  try {
-    const state = readJson(path.join(dest, 'bridge_state.json')) || {}
-    return Array.isArray(state.known_magpie_ports) ? state.known_magpie_ports : []
-  } catch { return [] }
+async function refreshBridgeRoutes(dest, mainPort, log, active) {
+  const statePath = path.join(dest, 'bridge_state.json')
+  const configPath = path.join(dest, 'gateway_config.json')
+  const state = readJson(statePath)
+  const config = readJson(configPath)
+  if (!state || !config || state.bridge_ready === false) return 0
+  const port = Number(state.bridge_port)
+  const magpiePort = Number(state.magpie_port)
+  if (!port || !magpiePort || port === magpiePort || port === mainPort ||
+      port !== Number(config.listen_port) || magpiePort !== Number(config.up_port) ||
+      Number(state.main_port) !== mainPort || !await health(port, magpiePort)) return 0
+  // A watcher can migrate the bridge while /healthz is in flight.
+  if (!active() || JSON.stringify(state) !== JSON.stringify(readJson(statePath)) ||
+      JSON.stringify(config) !== JSON.stringify(readJson(configPath))) return 0
+  wireLocalMagpieRoutes(port, state, log)
+  return port
 }
 
-function readKnownBridgePorts(dest) {
-  try {
-    const state = readJson(path.join(dest, 'bridge_state.json')) || {}
-    return Array.isArray(state.known_bridge_ports) ? state.known_bridge_ports : []
-  } catch { return [] }
-}
-
-function wireLocalMagpieRoutes(port, magpiePort, log = () => {}, extraOldPorts = [], extraOldBridgePorts = []) {
+function wireLocalMagpieRoutes(port, state, log) {
   const files = [
     path.join(HOME, '.dsh', 'settings.yaml'),
     path.join(HOME, '.dsh', 'cordis.patch.yml'),
@@ -313,12 +327,13 @@ function wireLocalMagpieRoutes(port, magpiePort, log = () => {}, extraOldPorts =
   } catch { /* no models */ }
   let changed = 0
   const oldPorts = new Set([
-    Number(magpiePort),
-    ...extraOldPorts.map(Number),
-    ...extraOldBridgePorts.map(Number)
+    Number(state.magpie_port),
+    ...(state.known_magpie_ports || []).map(Number),
+    ...(state.known_bridge_ports || []).map(Number)
   ])
   for (const oldPort of oldPorts) {
-    if (!oldPort || oldPort === Number(port)) continue
+    if (!Number.isInteger(oldPort) || oldPort <= 0 || oldPort > 65535 ||
+        oldPort === port || oldPort === Number(state.main_port)) continue
     for (const file of files) changed += rewriteLocalMagpieUrls(file, oldPort, port, log)
   }
   return changed
@@ -343,8 +358,7 @@ function wireCodex(port, log) {
     ''
   ].join('\n')
   try {
-    fs.writeFileSync(file + '.bak-gw', text)
-    fs.writeFileSync(file, text.replace(/\s*$/, '\n') + block)
+    saveClientText(file, text, text.replace(/\s*$/, '\n') + block)
     log('codex: provider table added')
     return true
   } catch (e) {
@@ -399,9 +413,8 @@ export function raiseStreamTimeoutIn(file, port, log = () => {}) {
     }
   }
   if (changed) {
-    try { fs.writeFileSync(file + '.bak-gw', text) } catch { /* backup is best effort */ }
     try {
-      fs.writeFileSync(file, lines.join(newline))
+      saveClientText(file, text, lines.join(newline))
       log(`stream timeout: ${changed} provider(s) in ${file}`)
     } catch (e) {
       log(`stream timeout ${file}: ${e.message}`)
@@ -464,56 +477,36 @@ export function raiseDshStreamTimeoutsLive(ctx, port, log = () => {}) {
 // watcher has a single-instance lock; starting it on every boot is harmless.
 // Both addresses are dynamic: Magpie's port comes from gateway.json on every
 // boot, and the bridge port is taken from bridge_state.json or a free port.
-async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
+async function setupMagpieBridge(cfg, mainPort, log, active) {
   const dest = cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')
   const discovery = discoverMagpieUpstream()
   if (!discovery && !cfg.magpieUpstream) {
     log('magpie gateway not running; bridge skipped (no fixed port fallback)')
-    return { up: false, port: 0, magpiePort: 0 }
+    return null
   }
-  let upstream = cfg.magpieUpstream || (discovery && discovery.upstream)
-  let magpiePort = discovery ? Number(discovery.port) : 0
-  if (cfg.magpieUpstream) {
-    try {
-      const u = new URL(cfg.magpieUpstream)
-      upstream = cfg.magpieUpstream
-      magpiePort = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
-    } catch { upstream = '' }
-  }
-  if (!upstream) {
+  let endpoint
+  try { endpoint = new URL(cfg.magpieUpstream || discovery.upstream) } catch { /* unavailable */ }
+  if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol)) {
     log('magpie gateway address unavailable; bridge skipped')
-    return { up: false, port: 0, magpiePort: 0 }
+    return null
   }
+  const upstream = endpoint.origin
+  const magpiePort = Number(endpoint.port) || (endpoint.protocol === 'https:' ? 443 : 80)
 
   const existingCfg = readJson(path.join(dest, 'gateway_config.json')) || {}
   let port = Number(cfg.magpiePort) || Number(existingCfg.listen_port) || 0
-  if (port && magpiePort && Number(port) === Number(magpiePort)) {
-    log(`bridge port ${port} is now used by Magpie; choosing another`)
-    port = 0
-  }
-  if (!port) {
-    try { port = await freePort() } catch (e) {
-      log(`magpie bridge free port: ${e && e.message ? e.message : e}`)
-      return { up: false, port: 0, magpiePort }
-    }
-  }
-  if (existingCfg.listen_port && Number(existingCfg.listen_port) !== port &&
-      Number(existingCfg.listen_port) !== Number(magpiePort)) {
-    const stopped = stopPort(Number(existingCfg.listen_port))
-    if (stopped) log(`stopped old magpie bridge on ${existingCfg.listen_port} (${stopped} pid)`)
-  }
-
-  let copied = []
-  try { copied = ensureBridgeFiles(dest, port, upstream, log) } catch (e) {
-    log(`magpie bridge files: ${e && e.message ? e.message : e}`)
-    return { up: false, port, magpiePort }
+  while (!Number.isInteger(port) || port <= 0 || port > 65535 || port === magpiePort || port === mainPort) {
+    port = await freePort()
+    if (!active()) return null
   }
   const statePath = path.join(dest, 'bridge_state.json')
   try {
-    const previousState = readJson(statePath) || {}
+    const previousState = fs.existsSync(statePath) ? readJson(statePath) : {}
+    if (!previousState) throw new Error('cannot read existing bridge state')
+    ensureBridgeFiles(dest, port, upstream)
     const asPort = (value) => {
       const n = Number(value)
-      return Number.isInteger(n) && n > 0 ? n : 0
+      return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 0
     }
     const knownMagpiePorts = [...new Set([
       ...(Array.isArray(previousState.known_magpie_ports) ? previousState.known_magpie_ports : []),
@@ -523,50 +516,30 @@ async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
     const knownBridgePorts = [...new Set([
       ...(Array.isArray(previousState.known_bridge_ports) ? previousState.known_bridge_ports : []),
       previousState.bridge_port,
+      existingCfg.listen_port,
       port
     ].map(asPort).filter(Boolean))].slice(-10)
-    fs.writeFileSync(statePath, JSON.stringify({
+    writeJson(statePath, {
+      auto_start: cfg.autoStart !== false,
+      fixed_upstream: Boolean(cfg.magpieUpstream),
       bridge_port: port,
       magpie_port: magpiePort,
-      magpie_host: discovery ? discovery.host : '127.0.0.1',
-      magpie_scheme: discovery ? discovery.scheme : 'http',
+      magpie_host: endpoint.hostname,
+      magpie_scheme: endpoint.protocol.slice(0, -1),
       main_port: Number(mainPort) || 0,
       main_config: path.join(cfg.dest || path.join(LOCAL, 'xcapi-gateway'), 'gateway_config.json'),
       upstream,
       known_magpie_ports: knownMagpiePorts,
       known_bridge_ports: knownBridgePorts
-    }, null, 2))
+    })
   } catch (e) {
     log(`magpie bridge state: ${e && e.message ? e.message : e}`)
+    return null
   }
 
-  let up = await health(port)
-  if (up && copied.includes('gateway.py')) {
-    const stopped = stopPort(port)
-    if (stopped) { log(`restarted magpie bridge (${stopped} pid)`); await sleep(600); up = false }
-  }
-  if (!up && cfg.autoStart !== false) {
-    try {
-      const exe = findPythonw(cfg.pythonPath)
-      const child = spawn(exe, [path.join(dest, 'run.py')], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        cwd: dest
-      })
-      child.on('error', (e) => log(`magpie bridge spawn ${exe}: ${e.message}`))
-      child.unref()
-    } catch (e) {
-      log(`magpie bridge spawn: ${e && e.message ? e.message : e}`)
-    }
-    for (let i = 0; i < 24 && !up; i++) {
-      await sleep(250)
-      up = await health(port)
-    }
-    log(up ? `magpie bridge started on ${port}` : `magpie bridge did not answer on ${port}`)
-  }
+  // The watcher owns collision recovery and starts the supervisor, even on a cold boot.
   const watcher = path.join(dest, 'config_watch.py')
-  if (up && fs.existsSync(watcher)) {
+  if (cfg.autoStart !== false && fs.existsSync(watcher)) {
     try {
       const exe = findPythonw(cfg.pythonPath)
       const child = spawn(exe, [
@@ -580,12 +553,7 @@ async function setupMagpieBridge(cfg, mainPort, log = () => {}) {
       log(`config watcher spawn: ${e && e.message ? e.message : e}`)
     }
   }
-  // Only move client URLs onto the bridge when it is actually healthy.
-  // Otherwise leave them direct (working, though unprotected) instead of
-  // pointing every request at a dead local port.
-  if (up) wireLocalMagpieRoutes(port, magpiePort, log, readKnownMagpiePorts(dest), readKnownBridgePorts(dest))
-  else log('magpie bridge down; kept direct Magpie URLs')
-  return { up, port, magpiePort }
+  return dest
 }
 
 function wireMagpie(port, log) {
@@ -597,18 +565,17 @@ function wireMagpie(port, log) {
   for (const name of entries) {
     if (!name.endsWith('.json')) continue
     const file = path.join(dir, name)
-    const doc = readJson(file)
-    if (!doc || typeof doc.base !== 'string') continue
-    if (!/^https?:\/\/api\.xingchiapi\.com/i.test(doc.base)) continue
     try {
-      fs.writeFileSync(file + '.bak-gw', JSON.stringify(doc, null, 2))
+      const text = fs.readFileSync(file, 'utf8')
+      const doc = JSON.parse(text.replace(/^\uFEFF/, ''))
+      if (!doc || typeof doc.base !== 'string' || !/^https?:\/\/api\.xingchiapi\.com(?:\/|$)/i.test(doc.base)) continue
       doc.base = target
       if (doc.sides && typeof doc.sides === 'object') {
         const sides = {}
         for (const [k, v] of Object.entries(doc.sides)) sides[k === 'https://api.xingchiapi.com/v1' ? target : k] = v
         doc.sides = sides
       }
-      fs.writeFileSync(file, JSON.stringify(doc, null, 2))
+      saveClientText(file, text, (text.startsWith('\uFEFF') ? '\uFEFF' : '') + JSON.stringify(doc, null, 2))
       changed++
     } catch (e) {
       log(`magpie ${name}: ${e.message}`)
@@ -620,7 +587,6 @@ function wireMagpie(port, log) {
 
 export function apply(ctx, config = {}) {
   const cfg = config && typeof config === 'object' ? config : {}
-  const port = Number(cfg.port) || 3455
   const dest = cfg.dest || path.join(LOCAL, 'xcapi-gateway')
   const autoStart = cfg.autoStart !== false
   const wireClients = cfg.wireClients !== false
@@ -636,63 +602,65 @@ export function apply(ctx, config = {}) {
   }
 
   let routeTimer = null
+  let disposed = false
+  const active = () => !disposed
   const boot = async () => {
-    let bridgeUp = false
     let bridgePort = 0
-    let bridgeMagpiePort = 0
     try {
-      const copied = ensureFiles(dest)
+      const mainPath = path.join(dest, 'gateway_config.json')
+      const port = Number(cfg.port) || Number(readJson(mainPath)?.listen_port) || 3455
+      const copied = ensureFiles(dest, port)
       if (copied.length) log(`installed ${copied.join(', ')} -> ${dest}`)
-
-      let up = await health(port)
-      if (up && copied.includes('gateway.py')) {
-        const stopped = stopPort(port)
-        if (stopped) { log(`restarted gateway (${stopped} pid) to load new code`); await sleep(600); up = false }
-      }
+      const main = readJson(mainPath)
+      if (!main || Number(main.listen_port || port) !== port) throw new Error('main gateway config missing or port mismatch')
+      const upstreamPort = Number(main.up_port) || 443
+      let up = await health(port, upstreamPort)
+      if (disposed) return
       if (!up && autoStart) {
         const exe = findPythonw(cfg.pythonPath)
         const child = spawn(exe, [path.join(dest, 'run.py')], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
+          env: { ...process.env, XCAPI_GATEWAY_CONFIG: mainPath },
           cwd: dest
         })
         child.on('error', (e) => log(`spawn ${exe}: ${e.message}`))
         child.unref()
-        for (let i = 0; i < 24 && !up; i++) {
+        for (let i = 0; i < 24 && !up && !disposed; i++) {
           await sleep(250)
-          up = await health(port)
+          up = await health(port, upstreamPort)
         }
         log(up ? `gateway started on ${port}` : `gateway did not answer on ${port}`)
       }
-
+      if (disposed) return
+      if (fixStreamTimeout && up) {
+        raiseDshStreamTimeouts(port, log)
+        raiseDshStreamTimeoutsLive(ctx, port, log)
+      }
       if (wireClients) {
-        wireCodex(port, log)
-        wireMagpie(port, log)
-        const bridge = await setupMagpieBridge(cfg, port, log)
-        bridgeUp = !!(bridge && bridge.up)
-        bridgePort = Number(bridge && bridge.port) || 0
-        bridgeMagpiePort = Number(bridge && bridge.magpiePort) || 0
-        if (!routeTimer && bridgePort) {
-          routeTimer = setInterval(async () => {
+        if (up) {
+          wireCodex(port, log)
+          wireMagpie(port, log)
+        }
+        const bridgeDest = await setupMagpieBridge(cfg, port, log, active)
+        if (bridgeDest && !disposed) {
+          const refresh = async () => {
             try {
-              const found = discoverMagpieUpstream()
-              const liveMagpiePort = found ? Number(found.port) : bridgeMagpiePort
-              if (liveMagpiePort && await health(bridgePort)) {
-                wireLocalMagpieRoutes(bridgePort, liveMagpiePort, log, readKnownMagpiePorts(cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')), readKnownBridgePorts(cfg.magpieDest || path.join(LOCAL, 'xcapi-gateway-magpie')))
+              const live = await refreshBridgeRoutes(bridgeDest, port, log, active)
+              if (live && live !== bridgePort && fixStreamTimeout && !disposed) {
+                raiseDshStreamTimeouts(live, log)
+                raiseDshStreamTimeoutsLive(ctx, live, log)
               }
-            } catch { /* best effort */ }
-          }, 5000)
+              bridgePort = live
+            } catch (e) { log(`bridge refresh: ${e.message}`) }
+          }
+          await refresh()
+          if (!disposed) routeTimer = setInterval(refresh, 5000)
         }
       }
-      if (fixStreamTimeout) {
-        raiseDshStreamTimeouts(port, log)
-        if (bridgePort) raiseDshStreamTimeouts(bridgePort, log)
-        raiseDshStreamTimeoutsLive(ctx, port, log)
-        if (bridgePort) raiseDshStreamTimeoutsLive(ctx, bridgePort, log)
-      }
 
-      log(`ready port=${port} health=${up ? 'up' : 'down'} bridge=${bridgeUp ? 'up' : 'down'} dest=${dest}`)
+      log(`ready port=${port} health=${up ? 'up' : 'down'} bridge=${bridgePort || 'pending/off'} dest=${dest}`)
     } catch (e) {
       log(`boot: ${e && e.message ? e.message : e}`)
     }
@@ -712,10 +680,11 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => { clearTimeout(timer); if (routeTimer) clearInterval(routeTimer) })
+  const dispose = () => {
+    disposed = true
+    clearTimeout(timer)
+    if (routeTimer) clearInterval(routeTimer)
   }
-  return () => { clearTimeout(timer); if (routeTimer) clearInterval(routeTimer) }
+  if (typeof ctx.effect === 'function') ctx.effect(() => dispose)
+  return dispose
 }
-
-
