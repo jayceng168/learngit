@@ -7,8 +7,11 @@
   "up_port": 443,
   "user_agent": "codex_cli_rs/0.50.0 (Mac OS 15.0; arm64)",
   "mode": "flatten",
-  "unit_limit": 85,
+  "unit_limit": 90,
   "tail_units": 40,
+  "sticky_fold": true,
+  "fold_target": "auto",
+  "sticky_tail_units": 20,
   "max_prompt_tokens": 900000,
   "reserve_output_tokens": 40000,
   "max_output_chars": 100000,
@@ -18,7 +21,7 @@
   "summary_ratio": 0.06,
   "summary_max_tokens": 3000,
   "chat_enabled": true,
-  "chat_unit_limit": 85,
+  "chat_unit_limit": 90,
   "cache_stats": true,
   "cache_target_hit": 0.8,
   "flatten_split_messages": true,
@@ -31,9 +34,25 @@
   "retry_attempts": 3,
   "retry_backoff_ms": 1500,
   "retry_max_wait_ms": 30000,
+  "retry_status": [
+    429,
+    500,
+    502,
+    503,
+    504,
+    520,
+    521,
+    522,
+    523,
+    524
+  ],
   "stream_retry_on_sse": true,
   "stream_retry_on_json": true,
-  "stream_prebuffer_ms": 360000,
-  "stream_prebuffer_bytes": 1048576,
-  "retry_status": [429, 500, 502, 503, 504, 520, 521, 522, 523, 524]
+  "stream_prebuffer_ms": 120000,
+  "stream_prebuffer_bytes": 4194304,
+  "clean_tool_args": true,
+  "clean_tool_arg_keys": [
+    "session_id",
+    "sessionId"
+  ]
 }

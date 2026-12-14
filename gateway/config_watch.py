@@ -31,6 +31,7 @@ HOME = os.path.expanduser("~")
 APPDATA = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
 STATE_NAME = "bridge_state.json"
 CONFIG_NAME = "gateway_config.json"
+CONTROL_NAME = "config_watch.control.json"
 
 
 def default_files():
@@ -213,6 +214,8 @@ def _bridge_status(state_path, previous, state, status, reason=""):
 def ensure_supervisor(config_path, log_path):
     """An existing supervisor reloads the config. Relaunch only if its lock is free."""
     folder = os.path.dirname(config_path)
+    if os.path.exists(os.path.join(folder, "supervisor_stop.json")):
+        return  # lifecycle owns this persistent stop barrier
     runner = os.path.join(folder, "run.py")
     if not os.path.isfile(runner):
         return
@@ -290,6 +293,10 @@ def state_sync(state_path, log_path):
         "known_magpie_ports": remember(state["known_magpie_ports"], old_magpie_port, magpie_port),
         "known_bridge_ports": remember(state["known_bridge_ports"], old_bridge_port, bridge_port),
     })
+    if old_bridge_port and old_bridge_port != bridge_port and not state.get("pending_route_bridge_port"):
+        # Keep just the active transition across a failed health check. Global
+        # historical ports are not evidence that an arbitrary file is ours.
+        state["pending_route_bridge_port"] = old_bridge_port
     if not healthy:
         healthy = gateway_health(bridge_port, updated, timeout=0.3)
     if not healthy and state.get("auto_start") is not False:
@@ -311,51 +318,115 @@ def state_sync(state_path, log_path):
     return state
 
 
-def repair(path, replacements):
+def _sha256(raw):
     import hashlib
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _atomic_bytes(path, raw):
+    tmp = path + ".%d.tmp" % os.getpid()
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(raw)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _route_conflict(path, reason, expected="", actual=""):
+    return {"path": os.path.normcase(os.path.abspath(path)),
+            "reason": reason, "expected_sha256": expected,
+            "actual_sha256": actual,
+            "detected": time.strftime("%Y-%m-%dT%H:%M:%S")}
+
+
+def repair(path, replacements, conflicts=None, ownership=None, written=None):
     import re
     from pathlib import Path
 
     target = Path(path)
     try:
         raw = target.read_bytes()
+    except OSError:
+        return 0
+    before = _sha256(raw)
+    backup = Path(str(target) + '.bak-gw')
+    record = Path(str(backup) + '.sha256')
+    initial = None
+    try:
+        expected = (ownership or {}).get("sha256")
+        if expected and expected != before:
+            if conflicts is not None:
+                conflicts.append(_route_conflict(str(target), "external-edit", expected, before))
+            return 0
+        if backup.exists():
+            initial = _sha256(backup.read_bytes())
+            previous = record.read_bytes().strip().lower() if record.exists() else b''
+            fields = previous.decode("ascii", "ignore").split()
+            if fields != [initial, before] and (record.exists() or before != initial):
+                if conflicts is not None:
+                    expected = fields[1] if len(fields) == 2 and fields[0] == initial else initial
+                    conflicts.append(_route_conflict(str(target), "ownership-mismatch", expected, before))
+                return 0
+        elif record.exists() or ownership:
+            if conflicts is not None:
+                conflicts.append(_route_conflict(str(target), "backup-missing", "", before))
+            return 0
+    except OSError:
+        return 0
+    try:
         text = raw.decode("utf-8")  # retain BOM and exact line endings
-    except (OSError, UnicodeDecodeError):
+    except UnicodeDecodeError:
         return 0
     original = text
     count = 0
+    destinations = set()
     for old, new in replacements:
         if old and old != new and old in text:
             # An old port 345 must not match 3456 or an unrelated hostname.
-            text, hits = re.subn(re.escape(old) + r'(?![\w.:-])', lambda _: new, text)
+            # '@' is not a safe boundary: in URL authority syntax it may start
+            # userinfo, e.g. http://127.0.0.1:345@other-host/.
+            text, hits = re.subn(re.escape(old) + r'(?![\w.:@%\[\]-])', lambda _: new, text)
             count += hits
+            if hits:
+                destinations.add(new)
     if text == original:
         return 0
+
     try:
-        backup = Path(str(target) + '.bak-gw')
-        record = Path(str(backup) + '.sha256')
-        if not backup.exists():
-            with backup.open('xb') as handle:
-                handle.write(raw)
-        initial = hashlib.sha256(backup.read_bytes()).hexdigest()
-        before = hashlib.sha256(raw).hexdigest()
-        previous = record.read_bytes().strip().lower() if record.exists() else b''
-        trusted = initial == before or previous == (initial + ' ' + before).encode()
+        if initial is None:
+            # This is the first route write. Create the immutable baseline only
+            # if no other writer has created one in the meantime.
+            try:
+                with backup.open('xb') as handle:
+                    handle.write(raw)
+                initial = before
+            except FileExistsError:
+                if conflicts is not None:
+                    conflicts.append(_route_conflict(str(target), "backup-created-concurrently", "", before))
+                return 0
+
+        # Preserve the first backup forever and refuse to replace a file that
+        # changed after the snapshot used to compute the route rewrite.
         if target.read_bytes() != raw:
-            return 0  # another writer won; rescan on the next pass
+            if conflicts is not None:
+                conflicts.append(_route_conflict(str(target), "concurrent-edit", before,
+                                                 _sha256(target.read_bytes())))
+            return 0
         updated = text.encode('utf-8')
-        # A subsequent URL repair must not certify unrelated user edits as ours.
-        if not trusted and previous:
-            record.write_bytes(b'modified')
-        target.write_bytes(updated)
-        if trusted:
-            record.write_bytes((initial + ' ' + hashlib.sha256(updated).hexdigest()).encode())
-    except OSError:
+        _atomic_bytes(str(target), updated)
+        _atomic_bytes(str(record), (initial + ' ' + _sha256(updated)).encode('ascii'))
+    except (OSError, UnicodeError, ValueError):
         return 0
+    if written is not None:
+        written.update(destinations)
     return count
 
 
-def build_replacements(state, old=None, new=None):
+def build_replacements(state, old=None, new=None, ownership=None, previous=None, main_ready=True):
     if old and new:
         return [(old, new)]
     bridge_port = int(state.get("bridge_port") or 0)
@@ -365,32 +436,32 @@ def build_replacements(state, old=None, new=None):
     magpie_ports = []
     if state.get("magpie_port"):
         magpie_ports.append(int(state["magpie_port"]))
-    for value in state.get("known_magpie_ports", []):
-        try:
+    # Never apply the global port history to arbitrary files. Only a route
+    # recorded for this exact, unmodified file may follow a past bridge.
+    for value in ((ownership or {}).get("bridge_port"),
+                  state.get("pending_route_bridge_port"),
+                  (previous or {}).get("bridge_port"),
+                  (previous or {}).get("magpie_port")):
+        if str(value).isdigit() and 0 < int(value) < 65536:
             magpie_ports.append(int(value))
-        except (TypeError, ValueError):
-            pass
     pairs = []
     for port in sorted(set(magpie_ports)):
-        if port in (bridge_port, main_port):
+        if port in (bridge_port, main_port, (ownership or {}).get("main_port"),
+                    (previous or {}).get("main_port")):
             continue
         pairs.append(("http://127.0.0.1:%d" % port, "http://127.0.0.1:%d" % bridge_port))
         pairs.append(("http://localhost:%d" % port, "http://127.0.0.1:%d" % bridge_port))
-    for value in state.get("known_bridge_ports", []):
-        try:
-            port = int(value)
-        except (TypeError, ValueError):
-            continue
-        if port not in (bridge_port, main_port):
-            pairs.append(("http://127.0.0.1:%d" % port, "http://127.0.0.1:%d" % bridge_port))
-            pairs.append(("http://localhost:%d" % port, "http://127.0.0.1:%d" % bridge_port))
     # Direct xingchiapi users go to the main gateway, not through Magpie.  This
     # catches configs that point straight at the public API and therefore would
     # otherwise bypass the folding gateway entirely.
-    if main_port:
+    if main_port and main_ready:
         target = "http://127.0.0.1:%d" % main_port
         pairs.append(("https://api.xingchiapi.com", target))
         pairs.append(("http://api.xingchiapi.com", target))
+        owned_main = (ownership or {}).get("main_port")
+        if str(owned_main).isdigit() and int(owned_main) not in (0, main_port, bridge_port):
+            pairs.append(("http://127.0.0.1:%d" % int(owned_main), target))
+            pairs.append(("http://localhost:%d" % int(owned_main), target))
     # Deduplicate while preserving order.
     seen = set()
     unique = []
@@ -425,22 +496,109 @@ def acquire_single_instance(lock_path):
 
 
 def run_once(args, log_path):
+    if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(args.state)), "supervisor_stop.json")):
+        return 0
+    previous = read_json(args.state) or {}
     state = state_sync(args.state, log_path)
     if not state.get("bridge_ready"):
         return 0
-    replacements = build_replacements(state, args.old, args.new)
-    if state.get("main_port") and not main_gateway_healthy(state):
-        replacements = [(old, new) for old, new in replacements if "api.xingchiapi.com" not in old]
-    if not replacements:
-        log(log_path, "no bridge address yet; discovery waiting for Magpie")
-        return 0
+    main_ready = bool(state.get("main_port") and main_gateway_healthy(state))
     total = 0
+    route_conflicts = []
+    existing_conflicts = state.get("route_conflicts") or []
+    blocked = {os.path.normcase(os.path.abspath(str(item.get("path") or "")))
+               for item in existing_conflicts if isinstance(item, dict)}
+    ownerships = state.get("route_ownership") or {}
+    if not isinstance(ownerships, dict):
+        ownerships = {}
+    claimed = {}
     for path in expand_files(args.files):
-        count = repair(path, replacements)
+        normalized = os.path.normcase(os.path.abspath(path))
+        if normalized in blocked:
+            continue
+        ownership = ownerships.get(normalized)
+        if not isinstance(ownership, dict):
+            ownership = None
+        replacements = build_replacements(state, args.old, args.new, ownership, previous, main_ready)
+        written = set()
+        count = repair(path, replacements, route_conflicts, ownership, written)
         if count:
             log(log_path, "repaired %s (%d)" % (path, count))
             total += count
+            try:
+                from pathlib import Path
+                digest = _sha256(Path(path).read_bytes())
+                receipt = Path(path + '.bak-gw.sha256').read_text(encoding='ascii').split()
+                if len(receipt) == 2 and receipt[1] == digest:
+                    owner = dict(ownership or {}, sha256=digest)
+                    if "http://127.0.0.1:%d" % state["bridge_port"] in written:
+                        owner["bridge_port"] = state["bridge_port"]
+                    if main_ready and "http://127.0.0.1:%d" % state["main_port"] in written:
+                        owner["main_port"] = state["main_port"]
+                    claimed[normalized] = owner
+            except (OSError, UnicodeError):
+                pass
+    if route_conflicts or claimed or state.get("pending_route_bridge_port"):
+        # Merge into the latest state rather than saving the stale snapshot
+        # returned by state_sync; a concurrent installer update must win.
+        latest = read_json(args.state)
+        if isinstance(latest, dict):
+            merged = dict(latest)
+            existing = merged.get("route_conflicts") or []
+            if not isinstance(existing, list):
+                existing = []
+            known = {os.path.normcase(os.path.abspath(str(item.get("path") or "")))
+                     for item in existing if isinstance(item, dict)}
+            added = [item for item in route_conflicts if item["path"] not in known]
+            if added:
+                merged["route_conflicts"] = existing + added
+                for item in added:
+                    log(log_path, "route conflict; stopped rewriting %s (%s)" %
+                        (item["path"], item["reason"]))
+            if claimed:
+                owners = merged.get("route_ownership") or {}
+                merged["route_ownership"] = dict(owners if isinstance(owners, dict) else {}, **claimed)
+            if (latest.get("bridge_port") == state.get("bridge_port") and
+                    latest.get("pending_route_bridge_port") == state.get("pending_route_bridge_port")):
+                merged.pop("pending_route_bridge_port", None)
+            if merged != latest and read_json(args.state) == latest:
+                save_state(args.state, merged)
     return total
+
+
+def _watcher_state(state_path, **updates):
+    current = read_json(state_path)
+    if not isinstance(current, dict):
+        return
+    updated = dict(current)
+    updated.update(updates)
+    if updated != current and read_json(state_path) == current:
+        save_state(state_path, updated)
+
+
+def consume_control(control_path, state_path, pid=None):
+    """Consume a versioned stop/reload request without touching gateway processes."""
+    request = read_json(control_path)
+    if not isinstance(request, dict) or request.get("command") not in ("stop", "reload"):
+        return None
+    target_pid = request.get("pid")
+    if target_pid is not None:
+        try:
+            if int(target_pid) != int(pid if pid is not None else os.getpid()):
+                return None
+        except (TypeError, ValueError):
+            return None
+    if read_json(control_path) != request:
+        return None
+    try:
+        os.unlink(control_path)
+    except OSError:
+        return None
+    command = request["command"]
+    _watcher_state(state_path, watcher_pid=os.getpid(), watcher_control_version=1,
+                   watcher_control_ack=str(request.get("request_id") or "")[:120],
+                   watcher_status="stopping" if command == "stop" else "reloading")
+    return command
 
 
 def main():
@@ -452,6 +610,8 @@ def main():
     parser.add_argument("--files", nargs="*", default=default_files())
     parser.add_argument("--interval", type=float, default=3.0)
     parser.add_argument("--state", default=os.path.join(HERE, STATE_NAME))
+    parser.add_argument("--control", default=None,
+                        help="optional stop/reload JSON control file")
     parser.add_argument("--log", default=os.path.join(HERE, "config_watch.log"))
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
@@ -462,10 +622,32 @@ def main():
     lock = acquire_single_instance(os.path.join(os.path.dirname(os.path.abspath(args.log)), "config_watch.lock"))
     if lock is None:
         return
+    control_path = args.control or os.path.join(os.path.dirname(os.path.abspath(args.state)), CONTROL_NAME)
+    _watcher_state(args.state, watcher_pid=os.getpid(), watcher_control_version=1,
+                   watcher_status="running")
     log(args.log, "watcher start pid=%d state=%s" % (os.getpid(), args.state))
     while True:
         try:
+            command = consume_control(control_path, args.state)
+            if command == "stop":
+                _watcher_state(args.state, watcher_pid=os.getpid(), watcher_status="stopped")
+                log(args.log, "watcher stopped by control request")
+                lock.close()
+                return
+            if command == "reload":
+                log(args.log, "watcher reloading by control request")
+                lock.close()
+                try:
+                    os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
+                except OSError as exc:
+                    lock = acquire_single_instance(os.path.join(os.path.dirname(os.path.abspath(args.log)), "config_watch.lock"))
+                    if lock is None:
+                        return
+                    _watcher_state(args.state, watcher_status="running")
+                    log(args.log, "watcher reload failed: %s" % exc)
             run_once(args, args.log)
+            _watcher_state(args.state, watcher_pid=os.getpid(), watcher_control_version=1,
+                           watcher_status="running")
         except Exception as exc:  # never let one bad file kill the watcher
             log(args.log, "watcher error: %r" % (exc,))
         time.sleep(max(0.5, args.interval))

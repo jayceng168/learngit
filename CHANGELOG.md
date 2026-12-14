@@ -3,6 +3,23 @@
 本项目的所有重要变更都记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **高水位惰性冻结 + 纯追加不可变块（`sticky_fold` / `fold_target: "auto"`）**：
+  - 将 `unit_limit` 与 `chat_unit_limit` 默认高水位提升至 `90`（`sticky_tail_units: 20`）；折叠后在尾部再次越线前严格逐字节复用已冻结块，重折频次降低 ~87.5%，并在 `/healthz` 暴露 `sticky-fold-v1`。
+  - `fold_target: "auto"` 对现代全段前缀缓存模型（如 `gpt-6.3-*`、`deepseek-*`）默认落地为 `input` 头部不可变 `user` 块（计 0 单元、不膨胀 `instructions`、不撑爆 `response.created`），对老 `gpt-6.1-*` 自动落地为 `instructions` 纯追加块。
+  - 新增并行工具调用 `call_id` / `tool_calls` 闭合检测、逐块 SHA-1 前缀防分叉自愈及原子持久化 `fold_state.json`（40 会话 / 8 MB 上限），历史内容 100% 无损。
+- **安全协作排空与守护控制（`lifecycle.py` / `safe_gateway.ps1`）**：引入带本机令牌鉴权的 `/__gateway/drain` 排空端点、`supervisor-v1` 状态协作与 `managed-retry-v1` 边界，杜绝升级时强杀在用网关进程。
+- **专项隔离回归测试**：新增 `test/test_sticky_fold.py`、`test/test_gateway_integrity.py`、`test/test_gateway_deadline.py`、`test/test_gateway_transport.py`、`test/test_lifecycle.py`、`test/test_watcher_ownership.py`。
+
+### Fixed
+
+- 修复 `index.js` 中 `llm-pi-ai/request-headers` waterfall 监听未调用 `next()` 导致的请求头准备异常，以及 PTC 模式下 `installToolGuards` / `sanitizeSessionArgs` 漏覆盖 `session_*` 工具和 `setupMagpieBridge` 凭陈旧 PID 跳过启动的问题。
+- 修复 `_forward` 收到 400 超窗错误触发 `budget_scale=0.55` 重试时误传已改写 `body`，以及 `flatten_shrink` 在负预算或触发超窗压缩后被 `flatten_split_messages` 覆写丢弃压缩结果的缺陷。
+- 强化 `_content_text` / `_render` / `_msg_text` 无损提取（保留 `call_id`、`action`/`command`、`refusal`、图片/文件占位与未知非空条目）。
+
 ## [1.3.2] - 2026-12-12
 
 ### Fixed

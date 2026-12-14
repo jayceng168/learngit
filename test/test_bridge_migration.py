@@ -48,7 +48,7 @@ class BridgeMigration(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        for name in ("gateway.py", "config_watch.py", "run.py"):
+        for name in ("gateway.py", "config_watch.py", "run.py", "lifecycle.py"):
             shutil.copyfile(SOURCE / name, self.root / name)
         spec = importlib.util.spec_from_file_location("isolated_watch", self.root / "config_watch.py")
         self.watch = importlib.util.module_from_spec(spec)

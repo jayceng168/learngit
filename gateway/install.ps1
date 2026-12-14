@@ -44,6 +44,7 @@ function Warn($m) { Write-Host "   [warn] $m" -ForegroundColor Yellow }
 function Fail($m) { Write-Host "   [fail] $m" -ForegroundColor Red }
 
 . (Join-Path $Here 'client_backup.ps1')
+. (Join-Path $Here 'safe_gateway.ps1')
 
 function Write-Utf8($path, $text) {
   [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
@@ -105,6 +106,17 @@ function Set-StreamIdleTimeout($path, $TargetPort = $Port) {
 if (-not ($Dsh -or $Codex -or $Magpie)) { $All = $true }
 if ($All) { $Dsh = $true; $Codex = $true; $Magpie = $true }
 
+# Reinstallation with default arguments preserves the installed route. Only
+# explicit -Upstream/-Port switches replace the corresponding existing fields.
+$existingConfigPath = Join-Path $Dest 'gateway_config.json'
+if (Test-Path -LiteralPath $existingConfigPath) {
+  $installedConfig = Get-Content -LiteralPath $existingConfigPath -Raw | ConvertFrom-Json
+  if (-not $PSBoundParameters.ContainsKey('Port')) { $Port = [int]$installedConfig.listen_port }
+  if (-not $PSBoundParameters.ContainsKey('Upstream')) {
+    $Upstream = "$($installedConfig.up_scheme)://$($installedConfig.up_host):$($installedConfig.up_port)/v1"
+  }
+}
+
 $u = [Uri]$Upstream
 $UpHost = $u.Host
 $UpScheme = $u.Scheme
@@ -122,8 +134,11 @@ if ($DryRun) { Warn "dry run: nothing will be written" }
 # ---------------------------------------------------------------- 1. install files
 Step "1/6 install gateway files"
 if (-not $DryRun) {
+  $prepared = Invoke-GatewayLifecycle $Dest 'prepare-update'
+  Show-GatewayLifecycle $prepared
+  if (-not $prepared.success) { Warn 'installation pending; running installation and client configuration were left intact'; exit 2 }
   New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-  foreach ($f in @("gateway.py", "run.py", "manage.ps1")) {
+  foreach ($f in @("gateway.py", "run.py", "lifecycle.py", "safe_gateway.ps1", "manage.ps1")) {
     Copy-Item (Join-Path $Here $f) (Join-Path $Dest $f) -Force
     Ok "$f"
   }
@@ -134,7 +149,7 @@ if (-not $DryRun) {
     $cfg.up_host   = $UpHost
     $cfg.up_port   = $UpPort
     $cfg.listen_port = $Port
-    Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 8)
+    Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 100)
     Ok "gateway_config.json (updated upstream/port, other settings kept)"
   } else {
     $cfg = Get-Content (Join-Path $Here "gateway_config.json") -Raw | ConvertFrom-Json
@@ -145,7 +160,11 @@ if (-not $DryRun) {
     Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 8)
     Ok "gateway_config.json"
   }
-} else { Skip "copy gateway.py / run.py / manage.ps1 / gateway_config.json -> $Dest" }
+  # Publish routes only after the installed code is actually serving them.
+  $activated = Invoke-GatewayLifecycle $Dest 'start'
+  Show-GatewayLifecycle $activated
+  if (-not $activated.success) { Warn 'activation pending; client configuration was left intact'; exit 2 }
+} else { Skip "copy gateway and lifecycle files -> $Dest" }
 
 # ---------------------------------------------------------------- 2. autostart
 Step "2/6 autostart"
@@ -277,6 +296,7 @@ else {
   $resolvedMagpiePort = $MagpiePort
   if (Test-Path $bridge) {
     & $bridge -Port $MagpiePort -Upstream $MagpieUpstream -Dest $MagpieDest -MainDest $Dest -DryRun:$DryRun
+    if (-not $DryRun -and $LASTEXITCODE -ne 0) { Warn 'Magpie bridge update is pending; no bridge activation was claimed'; exit 2 }
     $bridgeCfg = Join-Path $MagpieDest "gateway_config.json"
     if (-not $DryRun -and (Test-Path $bridgeCfg)) {
       try { $resolvedMagpiePort = [int]((Get-Content $bridgeCfg -Raw | ConvertFrom-Json).listen_port) } catch { }
@@ -296,39 +316,10 @@ else {
 Step "6/6 start gateway + health check"
 if ($DryRun) { Skip "start" }
 else {
-  $alive = $false
-  try { $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2 -UseBasicParsing; if ($r.Content -match '"ok"\s*:\s*true') { $alive = $true } } catch { $alive = $false }
-  if ($alive -and $Restart) {
-    $owners = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique
-    foreach ($ownerPid in $owners) {
-      if ($ownerPid -and $ownerPid -ne 0) {
-        try { Stop-Process -Id $ownerPid -Force -ErrorAction Stop; Ok "stopped gateway pid=$ownerPid (restart)" } catch { Warn "could not stop pid=$ownerPid" }
-      }
-    }
-    Start-Sleep -Milliseconds 500
-    $alive = $false
-  }
-  if ($alive) { Ok "already running on port $Port" }
-  else {
-    # migrate: if an older proxy of ours holds the port, stop it first
-    Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
-      if ($_.CommandLine -and $_.CommandLine -like "*xcapi-ua-proxy*") {
-        try { Stop-Process -Id $_.ProcessId -Force; Ok "stopped legacy proxy pid=$($_.ProcessId)" } catch { }
-      }
-    }
-    Start-Sleep -Milliseconds 400
-    if (-not $pythonw) { Fail "no pythonw; run: python `"$Dest\run.py`"" }
-    else {
-      Start-Process -FilePath $pythonw -ArgumentList "`"$Dest\run.py`"" -WindowStyle Hidden
-      for ($i = 0; $i -lt 20; $i++) {
-        Start-Sleep -Milliseconds 250
-        try { $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2 -UseBasicParsing; if ($r.StatusCode -eq 200 -and $r.Content -match '"ok"\s*:\s*true') { $alive = $true; break } } catch { }
-      }
-      if ($alive) { Ok "gateway up on http://127.0.0.1:$Port" } else { Fail "gateway did not answer /healthz; see $Dest\gateway.log" }
-    }
-  }
+  $started = Invoke-GatewayLifecycle $Dest 'start'
+  Show-GatewayLifecycle $started
+  if (-not $started.success) { Warn "installation saved, activation pending; see $Dest\gateway.log"; exit 2 }
 }
 
 Say ""
 Say "done. rollback: powershell -ExecutionPolicy Bypass -File `"$Here\uninstall.ps1`""
-

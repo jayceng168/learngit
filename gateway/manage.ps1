@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   xcapi-gateway control panel
   ---------------------------
@@ -15,6 +15,7 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+. (Join-Path $PSScriptRoot 'safe_gateway.ps1')
 $cfgPath = Join-Path $Dest "gateway_config.json"
 $port = 3455
 try { $port = (Get-Content $cfgPath -Raw | ConvertFrom-Json).listen_port } catch { }
@@ -27,7 +28,8 @@ function Get-Gw {
 function Test-Health {
   try {
     $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 3 -UseBasicParsing
-    return ($r.StatusCode -eq 200 -and $r.Content -match '"ok"\s*:\s*true')
+    $h = $r.Content | ConvertFrom-Json
+    return ($r.StatusCode -eq 200 -and $h.ok -eq $true -and $h.service -eq 'xcapi-gateway' -and -not $h.draining)
   } catch { return $false }
 }
 
@@ -46,6 +48,10 @@ switch ($Action.ToLower()) {
     Write-Host "port      : $port"
     Write-Host "process   : $(if ($procs) { ($procs | ForEach-Object { $_.ProcessId }) -join ',' } else { 'none' })"
     Write-Host "health    : $(if (Test-Health) { 'ok' } else { 'down' })"
+    $life = Invoke-GatewayLifecycle $Dest 'status'
+    if ($life.state) { Write-Host "lifecycle : $($life.state.status) $($life.state.detail)" }
+    if ($life.health) { Write-Host "code hash : $($life.health.code_sha256)  active=$($life.health.active_requests)  draining=$($life.health.draining)" }
+    if ($life.stop_requested) { Write-Host 'stop      : requested (start clears the barrier only after draining completes)' }
     if (Test-Path $cfgPath) {
       $c = Get-Content $cfgPath -Raw | ConvertFrom-Json
       Write-Host "upstream  : $($c.up_scheme)://$($c.up_host):$($c.up_port)"
@@ -54,27 +60,19 @@ switch ($Action.ToLower()) {
     }
   }
   "start" {
-    if (Test-Health) { Write-Host "already running"; break }
-    $pw = Get-Pythonw
-    if (-not $pw) { Write-Host "pythonw.exe not found"; break }
-    Start-Process -FilePath $pw -ArgumentList "`"$Dest\run.py`"" -WindowStyle Hidden
-    for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 250; if (Test-Health) { break } }
-    Write-Host $(if (Test-Health) { "started" } else { "failed; see $Dest\gateway.log" })
+    $result = Invoke-GatewayLifecycle $Dest 'start'
+    Show-GatewayLifecycle $result
+    if (-not $result.success) { exit 2 }
   }
   "stop" {
-    $n = 0
-    Get-Gw | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force; $n++ } catch { } }
-    Write-Host "stopped $n process(es)"
+    $result = Invoke-GatewayLifecycle $Dest 'stop'
+    Show-GatewayLifecycle $result
+    if (-not $result.success) { exit 2 }
   }
   "restart" {
-    $n = 0
-    Get-Gw | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force; $n++ } catch { } }
-    Start-Sleep -Milliseconds 500
-    $pw = Get-Pythonw
-    if (-not $pw) { Write-Host "pythonw.exe not found"; break }
-    Start-Process -FilePath $pw -ArgumentList "`"$Dest\run.py`"" -WindowStyle Hidden
-    for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 250; if (Test-Health) { break } }
-    Write-Host $(if (Test-Health) { "restarted ($n stopped)" } else { "failed; see $Dest\gateway.log" })
+    $result = Invoke-GatewayLifecycle $Dest 'restart'
+    Show-GatewayLifecycle $result
+    if (-not $result.success) { exit 2 }
   }
   "log" {
     Get-Content (Join-Path $Dest "gateway.log") -Tail $Lines
@@ -102,4 +100,3 @@ switch ($Action.ToLower()) {
   }
   default { Write-Host "usage: manage.ps1 status|start|stop|restart|log|test" }
 }
-

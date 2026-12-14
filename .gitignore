@@ -7,6 +7,15 @@ __pycache__/
 gateway.log
 plugin.log
 summary_cache.json
+fold_state.json
+cache_stats.json
+bridge_state.json
+control.token
+supervisor.state.json
+supervisor.lock
+stop.request
+watcher.stop
+watcher.pid
 
 # Local backups written by the installer
 *.bak-gw

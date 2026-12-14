@@ -119,7 +119,7 @@ DSH / Codex / Magpie
 
 | 情况 | 处理 | 是否有信息损失 |
 |---|---|---|
-| 单元数 > `unit_limit` | **折叠**：旧轮次按批搬进 `instructions`（`flatten_into_instructions`），`input` 只留最近几轮；失败时退回按轮拆分 user 消息 | 无 |
+| 单元数 > `unit_limit`（默认 90） | **高水位惰性冻结 + 纯追加不可变块**：尾部再次越线前逐字节复用已有冻结块（不重折）；现代全段缓存模型默认落地为 `input` 头部不可变 `user` 块（0 单元计数、不改 `instructions`），老 `gpt-6.1-*` 自动落地为 `instructions` 纯追加块 | 无 |
 | 折叠后仍超上下文预算 | 按窗口**摘要**（调模型压缩，带缓存） | 有，但保留要点 |
 | 摘要失败 | 退回截断，并标注省略了多少 | 有 |
 
@@ -164,11 +164,15 @@ http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
 
 | 键 | 默认 | 作用 |
 |---|---|---|
+| `unit_limit` / `chat_unit_limit` | `90` | 触发折叠的单元数高水位上限（离上游 100 硬限留 10 单元余量） |
+| `sticky_fold` | `true` | 开启高水位惰性冻结 + 纯追加不可变块；未再次越线前逐字节复用旧块，保护前缀缓存 |
+| `fold_target` | `"auto"` | 冻结块落地位置：`"auto"`（`gpt-6.3-*`/`deepseek-*` 等现代模型走 `input` 不可变 `user` 块，老 `gpt-6.1-*` 走 `instructions`）、`"input"` 或 `"instructions"` |
+| `sticky_tail_units` | `20` | 触发新块冻结时保留在尾部的结构化单元数目标值 |
 | `cache_stats` | `true` | 是否记录并暴露缓存统计 |
 | `cache_target_hit` | `0.8` | 目标命中率，仅用于判定/展示 |
-| `flatten_into_instructions` | `true` | 折叠时把旧轮次原文搬进 `instructions`，input 只留最近几轮（缓存关键） |
-| `instr_fold_block` | `5` | 每 5 轮才向 instructions 追加一批；批内逐字节不变，保证缓存连续命中 |
-| `flatten_split_messages` | `true` | 旧方案的按轮拆分（仅在 instructions 折叠失败时兜底） |
+| `flatten_into_instructions` | `true` | 兼容开关（仅在 `sticky_fold: false` 时生效） |
+| `instr_fold_block` | `5` | 兼容开关（仅在 `sticky_fold: false` 时生效） |
+| `flatten_split_messages` | `true` | 兜底无损拆分开关（仅在超窗回退且未触发摘要/截断时生效） |
 | `cache_key_fill` | `true` | 请求没带 `prompt_cache_key` 时，用 `session_id` 补一个稳定值 |
 | `cache_retention` | `""` | 非空时给请求补 `prompt_cache_retention`（如 `24h`） |
 

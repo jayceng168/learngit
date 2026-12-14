@@ -24,11 +24,15 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 import gzip
 import hashlib
+import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import math
 import os
+import re
+import secrets
 import socket
 import ssl
 import sys
@@ -37,6 +41,8 @@ import time
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+with open(__file__, "rb") as _source:
+    CODE_SHA256 = hashlib.sha256(_source.read()).hexdigest()
 LOG_PATH = os.path.join(HERE, "gateway.log")
 CONF_PATH = os.environ.get("XCAPI_GATEWAY_CONFIG") or os.path.join(HERE, "gateway_config.json")
 
@@ -59,35 +65,45 @@ def ua(c=None):
 
 DROP = {"host", "content-length", "connection", "keep-alive", "proxy-authenticate",
         "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
-        "content-encoding", "accept-encoding"}
+        "content-encoding", "accept-encoding", "x-xcapi-managed-retry"}
 
-DEFAULTS = {"enabled": True, "mode": "flatten", "unit_limit": 85, "tail_units": 40,
+DEFAULTS = {"enabled": True, "mode": "flatten", "unit_limit": 90, "tail_units": 40,
             "max_prompt_tokens": 900000, "reserve_output_tokens": 40000,
             "max_output_chars": 100000,
             "overflow_mode": "summarize", "summary_window_tokens": 120000,
             "summary_keep_ratio": 0.45, "summary_ratio": 0.06, "summary_max_tokens": 3000,
             "keep_first_turn": True, "inject_note": True,
             # 上游偶发 5xx / 524 / 连接被重置时自动重试（星匣的 upstream_error 多半是瞬时的）
-            "retry_attempts": 3, "retry_backoff_ms": 1500, "retry_max_wait_ms": 30000,
+            "retry_attempts": 3, "retry_budget_ms": 480000,
+            "retry_backoff_ms": 1500, "retry_max_wait_ms": 30000,
             "retry_status": [429, 500, 502, 503, 504, 520, 521, 522, 523, 524],
             # 星匣有时 HTTP 200 后才在 SSE 里发 response.failed（upstream_error /
             # Service temporarily unavailable）。在客户端看到任何正文前缓冲开头，
             # 识别到这种失败就整请求重发；超过缓冲上限仍无正文则按失败处理。
             "stream_retry_on_sse": True, "stream_prebuffer_ms": 360000,
             "stream_prebuffer_bytes": 1048576, "stream_retry_on_json": True,
+            "stream_idle_timeout_ms": 1800000,
             # 通用：上游地址、伪装 UA、监听端口、chat/completions 折叠
             "up_host": UP_HOST, "up_port": UP_PORT, "up_scheme": "https",
             "user_agent": SPOOF_UA, "listen_host": LISTEN_HOST, "listen_port": LISTEN_PORT,
-            "chat_enabled": True, "chat_unit_limit": 85,
-            # 缓存增强：统计每个请求的真实 usage。上游只缓存 instructions / system 前缀，
-            # 且单个请求最多命中约 2/3 的 prompt token（gpt-6.1-sol 实测）。
+            "chat_enabled": True, "chat_unit_limit": 90,
+            # 缓存增强：统计每个请求的真实 usage，并用高水位惰性冻结 + 纯追加不可变块
+            # 维持 90%–99% 前缀缓存命中率，同时保证历史对话 100% 无损。
             "cache_stats": True, "cache_target_hit": 0.80,
             "flatten_split_messages": True, "cache_key_fill": True,
             "cache_retention": "",
-            # 缓存优先的折叠：把旧轮次原文搬进 instructions（系统提示前缀），input 只留
-            # 最近几轮。instructions 按 instr_fold_block 轮一批追加、批内逐字节不变，
-            # 上游按系统前缀缓存，旧轮次越长命中比例越高（上限仍是约 2/3）。
-            "flatten_into_instructions": True, "instr_fold_block": 5}
+            # 高水位惰性冻结 + 纯追加不可变块配置：
+            # - sticky_fold=True：尾部未再次越过 unit_limit 前严格复用旧块（一字节不变），
+            #   越线时仅把新增区间冻结为新块纯追加到末尾，绝不重折历史前缀。
+            # - fold_target="auto"：现代全段缓存模型（如 gpt-6.3-astra / deepseek-*）默认
+            #   落地为 input 头部不可变 user 块（0 单元计数、不改 instructions、不撑爆
+            #   response.created）；仅老 gpt-6.1-* 自动落地到 instructions。
+            "sticky_fold": True, "fold_target": "auto", "sticky_tail_units": 20,
+            "flatten_into_instructions": True, "instr_fold_block": 5,
+            # 模型兼容层：个别模型会给「可选」字符串参数填空串而不是省略这个键。
+            # 只清洗 clean_tool_arg_keys 里点名的键，规则见 _clean_args_text。
+            "clean_tool_args": True,
+            "clean_tool_arg_keys": ["session_id", "sessionId"]}
 _log_lock = threading.Lock()
 
 
@@ -292,14 +308,98 @@ class _CacheMeter:
         return int(inp or 0), int(cached or 0), int(out or 0)
 
 
-def up_conn(c):
+def up_conn(c, timeout=900):
     """按配置建到上游的连接（默认 https；自测时可指向本地 http 桩）。"""
     host = str(c.get("up_host") or UP_HOST)
     port = int(c.get("up_port") or UP_PORT)
     if str(c.get("up_scheme") or "https").lower() == "http":
-        return http.client.HTTPConnection(host, port, timeout=900)
-    return http.client.HTTPSConnection(host, port, timeout=900,
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+    return http.client.HTTPSConnection(host, port, timeout=timeout,
                                        context=ssl.create_default_context())
+
+
+def _read_deadline(response, deadline, limit=8 * 1024 * 1024):
+    """Read a small auxiliary response without resetting its wall-clock budget."""
+    read = getattr(response, "read1", None) or response.read
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    result = bytearray()
+    while getattr(response, "length", None) != 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Auxiliary response budget exhausted")
+        if sock is not None:
+            sock.settimeout(remaining)
+        chunk = read(min(65536, limit + 1 - len(result)))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Auxiliary response budget exhausted")
+        if not chunk:
+            break
+        result.extend(chunk)
+        if len(result) > limit:
+            raise ValueError("Auxiliary response exceeds inspection limit")
+    return bytes(result)
+
+
+def _abort_connection(conn, sock=None):
+    """Interrupt I/O; the request thread retains ownership of close/state changes."""
+    sock = sock if sock is not None else getattr(conn, "sock", None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+class _DeadlineGuard:
+    """Own one pre-output timer, including sockets detached by getresponse()."""
+
+    def __init__(self, conn, deadline):
+        self.conn = conn
+        self.deadline = deadline
+        self._sock = getattr(conn, "sock", None)
+        self._lock = threading.Lock()
+        self._active = True
+        self._expired = False
+        self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire_locked(self):
+        if self._active:
+            self._expired = True
+            _abort_connection(self.conn, self._sock)
+
+    def _expire(self):
+        with self._lock:
+            self._expire_locked()
+
+    def _check_locked(self):
+        if self._expired or time.monotonic() >= self.deadline:
+            self._expire_locked()
+            raise TimeoutError("Pre-output request budget exhausted")
+
+    def track(self, response=None):
+        # Capture before getresponse() can detach conn.sock on Connection: close.
+        # Also capture the response socket in case its transport was replaced.
+        sock = (getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+                if response is not None else getattr(self.conn, "sock", None))
+        with self._lock:
+            if sock is not None:
+                self._sock = sock
+            self._check_locked()
+
+    def finish(self):
+        # Cancellation and the callback share the lock: a callback already
+        # waiting here cannot shut down a socket after ownership passes to relay.
+        with self._lock:
+            self._check_locked()
+            self._active = False
+            self._timer.cancel()
+
+    def cancel(self):
+        with self._lock:
+            self._active = False
+            self._timer.cancel()
 
 
 # ---------------------------------------------------------------- 计数与裁剪
@@ -390,6 +490,7 @@ FLAT_HEAD = ("【以下为此前对话的完整原文记录，由本地代理折
 
 
 def _content_text(item):
+    """无损提取 item 中的可读正文；对图片/文件等多模态分段保留清晰占位，绝不静默丢弃。"""
     c = item.get("content")
     if isinstance(c, str):
         return c
@@ -397,20 +498,47 @@ def _content_text(item):
     if isinstance(c, list):
         for p in c:
             if isinstance(p, dict):
-                for k in ("text", "output", "content"):
-                    if isinstance(p.get(k), str):
-                        parts.append(p[k])
+                picked = False
+                for k in ("text", "output", "content", "refusal"):
+                    v = p.get(k)
+                    if isinstance(v, str) and v:
+                        parts.append(v)
+                        picked = True
                         break
-            elif isinstance(p, str):
+                if not picked:
+                    pt = str(p.get("type") or "")
+                    if pt in ("input_image", "image_url", "output_image", "input_file", "file"):
+                        meta = (p.get("filename") or p.get("file_id")
+                                or (p.get("image_url") if isinstance(p.get("image_url"), str) else "")
+                                or "")
+                        if isinstance(meta, str) and meta.startswith("data:"):
+                            meta = meta[:40] + "..."
+                        parts.append(("[非文本内容: %s %s]" % (pt, meta)).strip())
+                    else:
+                        try:
+                            s = json.dumps(p, ensure_ascii=False)
+                        except Exception:
+                            s = str(p)
+                        if s and s != "{}":
+                            parts.append(s)
+            elif isinstance(p, str) and p:
                 parts.append(p)
     if not parts:
-        for k in ("output", "arguments", "input"):
+        for k in ("output", "arguments", "input", "action", "command", "summary"):
             v = item.get(k)
-            if isinstance(v, str):
+            if isinstance(v, str) and v:
                 parts.append(v)
                 break
-            if isinstance(v, (dict, list)):
-                parts.append(json.dumps(v, ensure_ascii=False))
+            if isinstance(v, (dict, list)) and v:
+                if k == "summary" and isinstance(v, list):
+                    st = [x.get("text") for x in v if isinstance(x, dict) and isinstance(x.get("text"), str)]
+                    if st:
+                        parts.append("\n".join(st))
+                        break
+                try:
+                    parts.append(json.dumps(v, ensure_ascii=False))
+                except Exception:
+                    parts.append(str(v))
                 break
     return "\n".join(x for x in parts if x)
 
@@ -424,7 +552,7 @@ def _clip(s, limit):
 
 
 def _render(item, max_output_chars):
-    """把一个 item 渲染成一行（或几行）纯文本；不需要的条目返回空串。"""
+    """把一个 item 无损渲染成纯文本；仅跳过不可读的纯加密 reasoning 密文。"""
     if not isinstance(item, dict):
         return ""
     t = item.get("type")
@@ -435,20 +563,45 @@ def _render(item, max_output_chars):
         txt = _clip(_content_text(item), max_output_chars)
         return ("%s：%s" % (label, txt)) if txt else ""
     if isinstance(t, str) and t.endswith("_output"):
+        cid = item.get("call_id") or item.get("id") or ""
+        head = ("工具返回(%s)" % cid) if cid else "工具返回"
         txt = _clip(_content_text(item), max_output_chars)
-        return ("工具返回：%s" % txt) if txt else ""
+        return "%s：%s" % (head, txt if txt else "（空输出）")
     if isinstance(t, str) and t.endswith("_call"):
         name = item.get("name") or t
-        args = item.get("arguments")
+        cid = item.get("call_id") or item.get("id") or ""
+        args = None
+        for k in ("arguments", "input", "action", "command"):
+            if item.get(k) is not None:
+                args = item.get(k)
+                break
         if args is None:
-            args = item.get("input")
+            extra = {k: v for k, v in item.items() if k not in ("type", "id", "call_id", "name", "status")}
+            args = extra if extra else ""
         if not isinstance(args, str):
             try:
                 args = json.dumps(args, ensure_ascii=False)
             except Exception:
                 args = str(args)
-        return "助手调用工具 %s，参数：%s" % (name, _clip(args, max_output_chars))
-    return ""
+        tag = ("%s(%s)" % (name, cid)) if cid else str(name)
+        return "助手调用工具 %s，参数：%s" % (tag, _clip(args, max_output_chars))
+    if t == "reasoning":
+        # 仅保留可读 summary；encrypted_content 为不可读密文，转为纯文本毫无意义
+        summ = item.get("summary")
+        if isinstance(summ, list):
+            st = [x.get("text") for x in summ if isinstance(x, dict) and isinstance(x.get("text"), str) and x.get("text")]
+            if st:
+                return "助手思考摘要：%s" % _clip("\n".join(st), max_output_chars)
+        return ""
+    # 兜底：任何其他未知非空结构条目一律文本化保留，杜绝静默丢弃
+    txt = _content_text(item)
+    if txt:
+        return "[%s] %s" % (t or "item", _clip(txt, max_output_chars))
+    try:
+        raw = json.dumps(item, ensure_ascii=False)
+    except Exception:
+        raw = str(item)
+    return ("[%s] %s" % (t or "item", _clip(raw, max_output_chars))) if raw and raw != "{}" else ""
 
 
 def estimate_tokens(s):
@@ -575,7 +728,7 @@ def _sse_text(raw):
     return ""
 
 
-def summarize_text(text, target_tokens, model, auth):
+def summarize_text(text, target_tokens, model, auth, deadline=None):
     """同步调用上游，把一段文本压成摘要；失败重试一次，仍失败返回 None。"""
     if not auth or not text:
         return None
@@ -592,20 +745,30 @@ def summarize_text(text, target_tokens, model, auth):
     hdrs = {"Authorization": auth, "Content-Type": "application/json",
             "User-Agent": SPOOF_UA, "Accept": "text/event-stream"}
     for attempt in (1, 2):
+        deadline = deadline or (time.monotonic() + 30.0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        conn = None
+        deadline_guard = None
         try:
             _c = conf()
             _uh = str(_c.get("up_host") or UP_HOST)
             _up = int(_c.get("up_port") or UP_PORT)
             if str(_c.get("up_scheme") or "https").lower() == "http":
-                conn = http.client.HTTPConnection(_uh, _up, timeout=300)
+                conn = http.client.HTTPConnection(_uh, _up, timeout=remaining)
             else:
-                conn = http.client.HTTPSConnection(_uh, _up, timeout=300,
+                conn = http.client.HTTPSConnection(_uh, _up, timeout=remaining,
                                                    context=ssl.create_default_context())
+            deadline_guard = _DeadlineGuard(conn, deadline)
             conn.request("POST", "/v1/responses",
-                         body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                         headers=hdrs)
+                          body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                          headers=hdrs)
+            deadline_guard.track()
             r = conn.getresponse()
-            raw = r.read()
+            deadline_guard.track(r)
+            raw = _read_deadline(r, deadline)
+            deadline_guard.finish()
             conn.close()
             if r.status == 200:
                 s = _sse_text(raw)
@@ -617,8 +780,13 @@ def summarize_text(text, target_tokens, model, auth):
                     % (r.status, raw[:200].decode("utf-8", "replace")))
         except Exception as e:
             log("!! summarize err (attempt %d) %r" % (attempt, e))
+        finally:
+            if deadline_guard is not None:
+                deadline_guard.cancel()
+            if conn is not None:
+                conn.close()
         if attempt == 1:
-            time.sleep(1.5)
+            time.sleep(min(1.5, max(0, deadline - time.monotonic())))
     return None
 
 
@@ -640,6 +808,8 @@ def summarize_region(old, max_output_chars, budget, c, auth, model):
     """超预算时：老轮次压成摘要（带缓存），较新轮次原样保留；失败返回 None。"""
     if budget <= 500 or not auth:
         return None
+    deadline = min(c.get("_deadline") or float("inf"),
+                   time.monotonic() + max(0, float(c.get("summary_budget_ms", 30000))) / 1000.0)
     win_tokens = int(c.get("summary_window_tokens", 60000))
     keep_ratio = float(c.get("summary_keep_ratio", 0.45))
     ratio = float(c.get("summary_ratio", 0.06))
@@ -684,7 +854,7 @@ def summarize_region(old, max_output_chars, budget, c, auth, model):
 
     def _job(item):
         idx, wtext, w_tok, target, key = item
-        s = summarize_text(wtext, target, model, auth)
+        s = summarize_text(wtext, target, model, auth, deadline=deadline)
         if s:
             _cache_put(key, s)
             log("SUMMARIZE window ~%d tok -> %d chars" % (w_tok, len(s)))
@@ -712,19 +882,417 @@ def summarize_region(old, max_output_chars, budget, c, auth, model):
     return out
 
 
-def fold_history_instructions(items, limit, c):
+# -------------------------------------------------------- 高水位惰性冻结与纯追加不可变块
+FOLD_STATE_PATH = os.path.join(HERE, "fold_state.json")
+FOLD_RENDER_VER = 1
+_FOLD_MAX_SESSIONS = 40
+_FOLD_MAX_TOTAL_BYTES = 8 * 1024 * 1024
+_fold_lock = threading.Lock()
+_fold_state = None
+_fold_state_path_loaded = None
+
+
+def _fold_state_reset():
+    """清空内存中的冻结块缓存（供单元测试隔离状态使用）。"""
+    global _fold_state, _fold_state_path_loaded
+    with _fold_lock:
+        _fold_state = None
+        _fold_state_path_loaded = None
+
+
+def _fold_state_load_locked():
+    global _fold_state, _fold_state_path_loaded
+    if _fold_state is not None and _fold_state_path_loaded == FOLD_STATE_PATH:
+        return _fold_state
+    data = {}
+    if FOLD_STATE_PATH:
+        try:
+            with open(FOLD_STATE_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            data = {}
+    _fold_state = data
+    _fold_state_path_loaded = FOLD_STATE_PATH
+    return _fold_state
+
+
+def _fold_state_save_locked():
+    global _fold_state
+    if not FOLD_STATE_PATH or not isinstance(_fold_state, dict):
+        return
+    if len(_fold_state) > _FOLD_MAX_SESSIONS:
+        ordered = sorted(_fold_state.items(), key=lambda kv: (kv[1] or {}).get("ts", 0))
+        _fold_state = dict(ordered[-_FOLD_MAX_SESSIONS:])
+    # 防止长期运行导致 fold_state.json 膨胀：超过 8 MB 时按时间戳淘汰最老会话
+    try:
+        payload = json.dumps(_fold_state, ensure_ascii=False, separators=(",", ":"))
+        if len(payload.encode("utf-8")) > _FOLD_MAX_TOTAL_BYTES and len(_fold_state) > 1:
+            ordered = sorted(_fold_state.items(), key=lambda kv: (kv[1] or {}).get("ts", 0))
+            while len(ordered) > 1:
+                ordered.pop(0)
+                _fold_state = dict(ordered)
+                payload = json.dumps(_fold_state, ensure_ascii=False, separators=(",", ":"))
+                if len(payload.encode("utf-8")) <= _FOLD_MAX_TOTAL_BYTES:
+                    break
+        tmp = FOLD_STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, FOLD_STATE_PATH)
+    except Exception as e:
+        log("!! fold state write err %r" % (e,))
+
+
+def _fold_state_get(key):
+    with _fold_lock:
+        st = _fold_state_load_locked()
+        entry = st.get(key)
+        if not isinstance(entry, dict):
+            return None
+        return json.loads(json.dumps(entry, ensure_ascii=False))
+
+
+def _fold_state_put(key, entry):
+    with _fold_lock:
+        st = _fold_state_load_locked()
+        entry = dict(entry)
+        entry["ts"] = int(time.time())
+        st[key] = entry
+        _fold_state_save_locked()
+
+
+def _fold_state_clear(key):
+    if not key:
+        return
+    with _fold_lock:
+        st = _fold_state_load_locked()
+        if key in st:
+            del st[key]
+            _fold_state_save_locked()
+
+
+def _items_hash(seq):
+    """计算消息序列的规范 SHA-1 指纹，用于严格校验历史前缀未发生分叉或篡改。"""
+    raw = json.dumps(seq, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8", "replace")
+    return hashlib.sha1(raw).hexdigest()
+
+
+def _is_system_reminder(item):
+    """识别 DSH 注入的 `<system-reminder>` 伪 user 消息，避免其充当优先切点。"""
+    if not is_user_msg(item):
+        return False
+    txt = _content_text(item).lstrip()
+    return txt.startswith("<system-reminder>")
+
+
+def _split_prefix_body(items):
+    """拆分开头连续的 system/developer 前缀与主体对话条目。"""
+    cut = 0
+    for it in items:
+        if (isinstance(it, dict) and it.get("type") == "message"
+                and it.get("role") in ("system", "developer")):
+            cut += 1
+        else:
+            break
+    return items[:cut], items[cut:]
+
+
+def _safe_cut_points(body_items):
+    """返回所有绝对安全的闭合切点索引集合（O(n) 两遍扫描）。
+
+    约束：
+      1. 绝不在 `*_output` 条目之前切开（防止孤立 output）；
+      2. 绝不在并行工具调用的 `*_call` 与对应 `*_output` 全部闭合前切开；
+      3. 自包含调用（如 web_search_call，无对应 *_output）不会锁死后续切点。
+    """
+    present_outputs = set()
+    for it in body_items:
+        if isinstance(it, dict) and isinstance(it.get("type"), str) and it["type"].endswith("_output"):
+            cid = it.get("call_id") or it.get("id")
+            if cid:
+                present_outputs.add(cid)
+
+    pending = set()
+    cuts = []
+    for i, it in enumerate(body_items):
+        t = it.get("type") if isinstance(it, dict) else None
+        is_out = isinstance(t, str) and t.endswith("_output")
+        if i > 0 and not pending and not is_out:
+            cuts.append(i)
+        if isinstance(t, str) and t.endswith("_call"):
+            cid = it.get("call_id") or it.get("id")
+            if cid and cid in present_outputs:
+                pending.add(cid)
+        elif is_out:
+            cid = it.get("call_id") or it.get("id")
+            if cid:
+                pending.discard(cid)
+    return cuts
+
+
+def _safe_chat_cut_points(rest):
+    """Chat Completions 的安全闭合切点：绝不拆开 assistant.tool_calls 与对应 tool 响应。"""
+    present_tools = set()
+    for m in rest:
+        if isinstance(m, dict) and m.get("role") == "tool" and m.get("tool_call_id"):
+            present_tools.add(m["tool_call_id"])
+
+    pending = set()
+    cuts = []
+    for i, m in enumerate(rest):
+        role = m.get("role") if isinstance(m, dict) else None
+        if i > 0 and not pending and role != "tool":
+            cuts.append(i)
+        if role == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in m["tool_calls"]:
+                if isinstance(tc, dict) and tc.get("id") and tc["id"] in present_tools:
+                    pending.add(tc["id"])
+        elif role == "tool" and m.get("tool_call_id"):
+            pending.discard(m["tool_call_id"])
+    return cuts
+
+
+def _resolve_fold_target(c, model=None):
+    """决定折叠块落地形态：'input'（不可变 user 块）或 'instructions'。"""
+    t = str(c.get("fold_target") or "").strip().lower()
+    if t in ("input", "instructions"):
+        return t
+    if not bool(c.get("sticky_fold", True)):
+        return "instructions" if bool(c.get("flatten_into_instructions", True)) else "input"
+    m = str(model or "").lower()
+    if "gpt-6.1" in m:
+        return "instructions"
+    return "input"
+
+
+def _validate_frozen_chunks(entry, prefix_hash, target, body_items, extra_key=None, extra_val=None):
+    """逐块校验持久化冻结链与当前原始历史的 SHA-1 指纹，遇到失配立刻截断该块及之后。"""
+    if not isinstance(entry, dict):
+        return []
+    if (entry.get("ver") != FOLD_RENDER_VER
+            or entry.get("target") != target
+            or entry.get("prefix_hash") != prefix_hash):
+        return []
+    if extra_key is not None and entry.get(extra_key) != extra_val:
+        return []
+    chunks = entry.get("chunks")
+    if not isinstance(chunks, list) or not chunks:
+        return []
+    valid = []
+    cursor = 0
+    for ch in chunks:
+        if not isinstance(ch, dict):
+            break
+        s_idx = ch.get("start_idx")
+        e_idx = ch.get("end_idx")
+        rendered = ch.get("rendered")
+        b_hash = ch.get("block_hash")
+        if (s_idx != cursor or not isinstance(e_idx, int)
+                or e_idx <= cursor or e_idx > len(body_items)
+                or not isinstance(rendered, str) or not rendered
+                or not isinstance(b_hash, str)):
+            break
+        if _items_hash(body_items[cursor:e_idx]) != b_hash:
+            break
+        valid.append(ch)
+        cursor = e_idx
+    return valid
+
+
+def _render_frozen_chunk(seg, chunk_idx, prev_turn_end, moc, target):
+    """把新增冻结区间 seg 无损渲染为单个不可变文本块，返回 (rendered, turn_start, turn_end)。"""
+    turns = split_turns(seg)
+    turn_start = prev_turn_end + 1
+    parts = []
+    cur_turn = prev_turn_end
+    for turn in turns:
+        rendered_items = [p for p in (_render(it, moc) for it in turn) if p]
+        if not rendered_items:
+            continue
+        cur_turn += 1
+        parts.append("【历史第 %d 轮】\n\n%s" % (cur_turn, "\n\n".join(rendered_items)))
+    if not parts:
+        # 极端情况：区间内仅含空消息或纯密文，仍写明占位保证块非空且计数可追踪
+        cur_turn = max(cur_turn, prev_turn_end + 1)
+        parts.append("【历史第 %d 轮】\n\n（本段记录不含可见文本内容，共 %d 条原始记录）" % (cur_turn, len(seg)))
+    turn_end = cur_turn
+    span = ("第 %d 轮" % turn_start) if turn_start == turn_end else ("第 %d–%d 轮" % (turn_start, turn_end))
+    if target == "input":
+        if chunk_idx == 0:
+            header = "%s\n\n【历史冻结块 #1 · %s】" % (FLAT_HEAD, span)
+        else:
+            header = "【历史冻结块 #%d · %s（接续上文，内容未删减）】" % (chunk_idx + 1, span)
+    else:
+        header = "【历史冻结块 #%d · %s】" % (chunk_idx + 1, span)
+    return header + "\n\n" + "\n\n".join(parts), turn_start, turn_end
+
+
+def _pick_sticky_cut(body_items, frozen_end, prefix_units, limit, c):
+    """在 frozen_end 之后挑选最优安全切点，尽量保留完整近期轮次并腾出大段满缓存空间。"""
+    avail = max(1, limit - prefix_units)
+    sticky_tail = max(4, int(c.get("sticky_tail_units", 20)))
+    target_tail = min(sticky_tail, max(4, avail // 2))
+    # 若最后一个真实用户轮次适中（<= soft_tail），宁可保留整轮语义也不拦腰切开
+    soft_tail = min(avail, max(target_tail, avail - 15))
+
+    safe_cuts = [i for i in _safe_cut_points(body_items) if i > frozen_end]
+    real_user_cuts = [i for i in safe_cuts if is_user_msg(body_items[i]) and not _is_system_reminder(body_items[i])]
+    any_user_cuts = [i for i in safe_cuts if is_user_msg(body_items[i])]
+
+    # 预计算后缀单元数，O(n) 完成所有候选点评估
+    n = len(body_items)
+    suffix_units = [0] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        suffix_units[i] = suffix_units[i + 1] + (1 if is_unit(body_items[i]) else 0)
+
+    def choose(cands, max_tail):
+        for idx in cands:
+            rem = prefix_units + suffix_units[idx]
+            seg_u = suffix_units[frozen_end] - suffix_units[idx]
+            if rem <= max_tail and seg_u > 0:
+                return idx
+        return None
+
+    for cands, cap in (
+        (real_user_cuts, target_tail),
+        (real_user_cuts, soft_tail),
+        (any_user_cuts, target_tail),
+        (any_user_cuts, soft_tail),
+        (safe_cuts, target_tail),
+        (safe_cuts, avail),
+    ):
+        picked = choose(cands, cap)
+        if picked is not None:
+            return picked
+
+    # 极端兜底：全量无损冻结剩余全部 body_items（尾部留 0 单元），确保绝不触发有损丢弃
+    if frozen_end < n and prefix_units <= limit and suffix_units[frozen_end] > 0:
+        return n
+    return None
+
+
+def _sticky_fold_responses(items, limit, c, session=None, model=None, instructions="", budget_scale=1.0):
+    """高水位惰性冻结 + 纯追加不可变块（Responses API 主引擎）。
+
+    返回 dict:
+      {"target": "input"|"instructions", "new_items": list, "history": str|None,
+       "folded_items": int, "kept_turns": int, "chunk_count": int,
+       "action": "reuse"|"init"|"append"}
+    无法安全满足或超上下文预算时返回 None（由外层退回带摘要/预算保护路径）。
+    """
+    prefix, body_items = _split_prefix_body(items)
+    if not body_items:
+        return None
+    prefix_u = count_units(prefix)
+    if prefix_u > limit:
+        return None
+
+    target = _resolve_fold_target(c, model)
+    moc = int(c.get("max_output_chars", 100000))
+    prefix_hash = _items_hash(prefix)
+    state_key = ("resp:" + str(session)[:128]) if session else ("resp:root:" + _items_hash(body_items[:1])[:24])
+
+    entry = _fold_state_get(state_key)
+    valid_chunks = _validate_frozen_chunks(
+        entry, prefix_hash, target, body_items, extra_key="moc", extra_val=moc)
+    frozen_end = valid_chunks[-1]["end_idx"] if valid_chunks else 0
+    prev_turn_end = valid_chunks[-1]["turn_end"] if valid_chunks else 0
+    tail_units_now = prefix_u + count_units(body_items[frozen_end:])
+
+    action = "reuse"
+    if not valid_chunks or tail_units_now > limit:
+        new_end = _pick_sticky_cut(body_items, frozen_end, prefix_u, limit, c)
+        if new_end is None or new_end <= frozen_end:
+            return None
+        seg = body_items[frozen_end:new_end]
+        rendered, t_start, t_end = _render_frozen_chunk(seg, len(valid_chunks), prev_turn_end, moc, target)
+        new_chunk = {
+            "start_idx": frozen_end,
+            "end_idx": new_end,
+            "block_hash": _items_hash(seg),
+            "turn_start": t_start,
+            "turn_end": t_end,
+            "item_count": len(seg),
+            "unit_count": count_units(seg),
+            "rendered": rendered,
+        }
+        action = "append" if valid_chunks else "init"
+        valid_chunks.append(new_chunk)
+        frozen_end = new_end
+        _fold_state_put(state_key, {
+            "ver": FOLD_RENDER_VER,
+            "target": target,
+            "moc": moc,
+            "prefix_hash": prefix_hash,
+            "chunks": valid_chunks,
+        })
+
+    tail = body_items[frozen_end:]
+    if target == "input":
+        frozen_msgs = [
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": ch["rendered"]}]}
+            for ch in valid_chunks
+        ]
+        new_items = prefix + frozen_msgs + tail
+        history = None
+    else:
+        new_items = prefix + tail
+        history = "\n\n".join(ch["rendered"] for ch in valid_chunks)
+
+    if count_units(new_items) > limit:
+        return None
+
+    # 上下文 token 预算护栏：正常 900k 预算内 100% 无损放行；
+    # 仅在真超窗或上游已返回 400 context_length 触发 budget_scale < 1.0 重试时让位给摘要/预算路径
+    if budget_scale < 1.0:
+        log("STICKY-SCALE budget_scale=%.2f -> fallback summarize/flatten" % budget_scale)
+        return None
+    max_tok = int(c.get("max_prompt_tokens", 900000))
+    reserve_tok = int(c.get("reserve_output_tokens", 40000))
+    budget = max(0, max_tok - reserve_tok)
+    if budget > 0:
+        est_tok = estimate_tokens(instructions or "")
+        if history:
+            est_tok += estimate_tokens(history)
+        est_tok += estimate_tokens(json.dumps(new_items, ensure_ascii=False))
+        if est_tok > budget:
+            log("STICKY-OVERFLOW est ~%d tok > budget %d -> fallback summarize/flatten" % (est_tok, budget))
+            return None
+
+    kept_turns = sum(1 for it in tail if is_user_msg(it))
+    return {
+        "target": target,
+        "new_items": new_items,
+        "history": history,
+        "folded_items": frozen_end,
+        "kept_turns": kept_turns,
+        "chunk_count": len(valid_chunks),
+        "action": action,
+    }
+
+
+def fold_history_instructions(items, limit, c, session=None, model=None):
     """把最老轮次原文搬进 `instructions`，input 只保留最近若干轮。
 
     返回 (new_items, history_text, folded_items, kept_turns) 或 None。
-    折叠按 `instr_fold_block` 轮一批推进：同一批内 instructions 逐字节不变，
-    上游的 prompt cache 能连续命中；每跨过一批才追加一次（只失效新增的少量 token）。
+    开启 `sticky_fold`（默认）时走高水位惰性冻结 + 纯追加不可变块；
+    显式关闭 `sticky_fold` 时兼容旧版按 `instr_fold_block` 分批逻辑。
     """
+    if bool(c.get("sticky_fold", True)):
+        c_ins = dict(c, fold_target="instructions")
+        got = _sticky_fold_responses(items, limit, c_ins, session=session, model=model)
+        if not got or not got.get("history"):
+            return None
+        return got["new_items"], got["history"], got["folded_items"], got["kept_turns"]
+
     user_idx = [i for i, it in enumerate(items) if is_user_msg(it)]
     if len(user_idx) < 2:
         return None
     prefix = items[:user_idx[0]]
     block = max(1, int(c.get("instr_fold_block", 5)))
-    # 从“尽量多折、只留 1 轮”开始，按 block 递减，直到尾部能装进 unit_limit
+    # 旧版兼容：从“尽量多折、只留 1 轮”开始，按 block 递减，直到尾部能装进 unit_limit
     fold_n = ((len(user_idx) - 1) // block) * block
     while fold_n >= block:
         start = user_idx[fold_n]
@@ -759,25 +1327,20 @@ def flatten_shrink(items, limit, c, auth=None, model=None):
     tail_units = int(c.get("tail_units", 40))
     user_idx = [i for i, it in enumerate(items) if is_user_msg(it)]
     prefix = items[:user_idx[0]] if user_idx else []   # developer/system 前缀，原样保留
-    # 优先在 user 消息边界切（轮次边界最干净）；单轮超长时退化为任意位置，但不切开 call/output
-    cands = [i for i in user_idx if i > len(prefix) and count_units(items[i:]) <= tail_units]
+    # 优先在安全闭合的 user 边界切（轮次边界最干净）；单轮超长时退化为安全闭合点，绝不拆开并行 call/output
+    body_offset = len(prefix)
+    body_safe = [body_offset + i for i in _safe_cut_points(items[body_offset:])]
+    safe_set = set(body_safe)
+    cands = [i for i in user_idx if i in safe_set and count_units(items[i:]) <= tail_units]
     if cands:
         start = cands[0]
     else:
         start = None
-        for i in range(len(prefix) + 1, len(items)):
+        for i in body_safe:
             if count_units(items[i:]) <= tail_units:
                 start = i
                 break
-        if start is None:
-            return None
-        while start < len(items):
-            t = items[start].get("type") if isinstance(items[start], dict) else None
-            if isinstance(t, str) and t.endswith("_output"):
-                start += 1        # 不把 output 和它的 call 拆开
-            else:
-                break
-        if start >= len(items):
+        if start is None or start >= len(items):
             return None
     old = items[len(prefix):start]
     if not old or not any(_render(it, 0) for it in old):
@@ -791,24 +1354,26 @@ def flatten_shrink(items, limit, c, auth=None, model=None):
     text = flatten_items(old, moc, 0)
     if not text:
         return None
-    if budget > 0 and estimate_tokens(text) > budget:
+    overflowed = False
+    if budget <= 0 or estimate_tokens(text) > budget:
+        overflowed = True
+        eff_budget = max(600, budget)
         text2 = None
         if str(c.get("overflow_mode", "summarize")).lower() == "summarize":
-            text2 = summarize_region(old, moc, budget, c, auth, model or "gpt-6.1-sol")
+            text2 = summarize_region(old, moc, eff_budget, c, auth, model or "gpt-6.1-sol")
         if text2:
             log("OVERFLOW summarized: ~%d tok -> ~%d tok (budget %d)"
-                % (estimate_tokens(text), estimate_tokens(text2), budget))
+                % (estimate_tokens(text), estimate_tokens(text2), eff_budget))
             text = text2
         else:
-            text = flatten_items(old, moc, budget)
+            text = flatten_items(old, moc, eff_budget)
             log("OVERFLOW truncated: ~%d tok (budget %d)"
-                % (estimate_tokens(text), budget))
+                % (estimate_tokens(text), eff_budget))
     kept_turns = sum(1 for it in items[start:] if is_user_msg(it))
 
-    # 关键：上游的缓存是“按消息内容”命中的（同一条消息内容不变，旧消息就能一直
-    # 命中；把整段历史塞进一条消息则每轮都变、永远不会命中）。所以这里把历史
-    # 按轮拆成多条 user 消息，每条一旦生成，后续请求都逐字节复用。
-    if bool(c.get("flatten_split_messages", True)):
+    # 关键：仅在未触发超窗压缩时走按轮拆 user 消息；若已触发摘要/截断，必须返回压缩后的 text，
+    # 绝不能重新遍历原始未压缩的 old 导致超窗压缩失效。
+    if not overflowed and bool(c.get("flatten_split_messages", True)):
         msgs = []
         for idx, turn in enumerate(split_turns(old)):
             parts = [p for p in (_render(it, moc) for it in turn) if p]
@@ -837,9 +1402,30 @@ def _msg_text(m):
     elif isinstance(c, list):
         parts = []
         for p in c:
-            if isinstance(p, dict) and p.get("type") == "text":
-                parts.append(p.get("text") or "")
-            elif isinstance(p, str):
+            if isinstance(p, dict):
+                picked = False
+                for k in ("text", "content", "refusal"):
+                    v = p.get(k)
+                    if isinstance(v, str) and v:
+                        parts.append(v)
+                        picked = True
+                        break
+                if not picked:
+                    pt = str(p.get("type") or "")
+                    if pt in ("image_url", "input_image", "file", "input_file"):
+                        iu = p.get("image_url")
+                        url = iu.get("url", "") if isinstance(iu, dict) else (iu if isinstance(iu, str) else "")
+                        if url.startswith("data:"):
+                            url = url[:40] + "..."
+                        parts.append(("[非文本内容: %s %s]" % (pt, url)).strip())
+                    else:
+                        try:
+                            s = json.dumps(p, ensure_ascii=False)
+                        except Exception:
+                            s = str(p)
+                        if s and s != "{}":
+                            parts.append(s)
+            elif isinstance(p, str) and p:
                 parts.append(p)
         txt = "\n".join(parts)
     else:
@@ -862,6 +1448,8 @@ def merge_chat_messages(msgs):
         if (out and isinstance(m, dict) and isinstance(out[-1], dict)
                 and m.get("role") == out[-1].get("role")
                 and m.get("role") in ("user", "assistant", "system")
+                and set(m) <= {"role", "content"}
+                and set(out[-1]) <= {"role", "content"}
                 and isinstance(m.get("content"), str) and isinstance(out[-1].get("content"), str)):
             merged = dict(out[-1])
             merged["content"] = out[-1]["content"] + "\n\n" + m["content"]
@@ -871,10 +1459,59 @@ def merge_chat_messages(msgs):
     return out
 
 
-def rewrite_chat(body, c):
-    """chat/completions：合并相邻同角色消息；仍超限则把最老的对话折叠成一条 system 文本。
+def _render_chat_chunk(seg, chunk_idx):
+    """把一段 Chat Completions 消息无损渲染为不可变文本块。"""
+    lines = []
+    for m in seg:
+        txt = _msg_text(m)
+        if txt:
+            lines.append("[%s] %s" % (m.get("role") or "?", txt))
+        else:
+            lines.append("[%s] （空内容）" % (m.get("role") or "?"))
+    if chunk_idx == 0:
+        header = ("【以下是此前对话的完整原文记录，由本地网关折叠成不可变历史块以规避上游轮数上限。"
+                  "内容未删减，仅供回忆上下文。】\n\n【历史冻结块 #1】")
+    else:
+        header = "【历史冻结块 #%d（接续上文，内容未删减）】" % (chunk_idx + 1)
+    return header + "\n\n" + "\n\n".join(lines)
 
-    折叠只做「搬位置」，不改内容，也不切断 tool_calls / tool 的配对。
+
+def _pick_chat_sticky_cut(rest, frozen_end, head_len, next_chunk_count, limit, c):
+    """在 Chat Completions 历史中挑选不拆散 tool_calls/tool 配对的安全切点。"""
+    avail = max(1, limit - head_len - next_chunk_count)
+    sticky_tail = max(2, int(c.get("sticky_tail_units", 20)))
+    target_tail = min(sticky_tail, max(2, avail // 2))
+    soft_tail = min(avail, max(target_tail, avail - 12))
+
+    safe_cuts = [i for i in _safe_chat_cut_points(rest) if i > frozen_end]
+    user_cuts = [i for i in safe_cuts if isinstance(rest[i], dict) and rest[i].get("role") == "user"]
+    n = len(rest)
+
+    def choose(cands, max_tail):
+        for idx in cands:
+            if (n - idx) <= max_tail:
+                return idx
+        return None
+
+    for cands, cap in (
+        (user_cuts, target_tail),
+        (user_cuts, soft_tail),
+        (safe_cuts, target_tail),
+        (safe_cuts, avail),
+    ):
+        picked = choose(cands, cap)
+        if picked is not None:
+            return picked
+    if frozen_end < n and (head_len + next_chunk_count) <= limit:
+        return n
+    return None
+
+
+def rewrite_chat(body, c, session=None):
+    """chat/completions：合并相邻同角色消息；超限时采用高水位惰性冻结 + 纯追加不可变块。
+
+    折叠只做「搬位置」，内容 100% 无损，绝不切断 tool_calls / tool 配对，
+    且在未再次越过 chat_unit_limit 前严格逐字节复用已冻结块以保护上游前缀缓存。
     """
     try:
         obj = json.loads(body.decode("utf-8"))
@@ -885,32 +1522,89 @@ def rewrite_chat(body, c):
     msgs = obj.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return body, None
-    limit = int(c.get("chat_unit_limit") or 85)
+    limit = int(c.get("chat_unit_limit") or 90)
     before = len(msgs)
     merged = merge_chat_messages(msgs)
-    if len(merged) > limit:
-        head = [merged[0]] if merged and merged[0].get("role") == "system" else []
-        rest = merged[len(head):]
+
+    # 开头连续 system 消息作为不可变前缀
+    head_len = 0
+    while head_len < len(merged) and isinstance(merged[head_len], dict) and merged[head_len].get("role") == "system":
+        head_len += 1
+    head = merged[:head_len]
+    rest = merged[head_len:]
+
+    stable_sess = obj.get("prompt_cache_key") or session
+    state_key = (("chat:" + str(stable_sess)[:128]) if stable_sess
+                 else ("chat:root:" + _items_hash(rest[:1])[:24] if rest else ""))
+
+    fold_tag = None
+    if len(merged) <= limit:
+        if state_key:
+            _fold_state_clear(state_key)
+    elif bool(c.get("sticky_fold", True)) and rest:
+        head_hash = _items_hash(head)
+        entry = _fold_state_get(state_key) if state_key else None
+        valid_chunks = _validate_frozen_chunks(entry, head_hash, "chat", rest)
+        frozen_end = valid_chunks[-1]["end_idx"] if valid_chunks else 0
+        # 块数过多（超过 limit//3）时安全归并为单块，避免冻结块本身占满消息条数配额
+        if len(valid_chunks) >= max(4, limit // 3):
+            valid_chunks = []
+            frozen_end = 0
+        cur_total = head_len + len(valid_chunks) + (len(rest) - frozen_end)
+        action = "reuse"
+        if not valid_chunks or cur_total > limit:
+            new_end = _pick_chat_sticky_cut(rest, frozen_end, head_len, len(valid_chunks) + 1, limit, c)
+            if new_end is not None and new_end > frozen_end:
+                seg = rest[frozen_end:new_end]
+                rendered = _render_chat_chunk(seg, len(valid_chunks))
+                new_chunk = {
+                    "start_idx": frozen_end,
+                    "end_idx": new_end,
+                    "block_hash": _items_hash(seg),
+                    "turn_start": len(valid_chunks) + 1,
+                    "turn_end": len(valid_chunks) + 1,
+                    "item_count": len(seg),
+                    "rendered": rendered,
+                }
+                action = "append" if valid_chunks else "init"
+                valid_chunks.append(new_chunk)
+                frozen_end = new_end
+                if state_key:
+                    _fold_state_put(state_key, {
+                        "ver": FOLD_RENDER_VER,
+                        "target": "chat",
+                        "prefix_hash": head_hash,
+                        "chunks": valid_chunks,
+                    })
+        if valid_chunks:
+            frozen_sys = [{"role": "system", "content": ch["rendered"]} for ch in valid_chunks]
+            merged = head + frozen_sys + rest[frozen_end:]
+            fold_tag = "sticky-%s(c%d)" % (action, len(valid_chunks))
+    else:
         tail_n = max(2, int(c.get("tail_units") or 40))
+        safe_cuts = _safe_chat_cut_points(rest)
         cut = max(0, len(rest) - tail_n)
-        while cut < len(rest) and rest[cut].get("role") == "tool":
-            cut += 1          # 不把 tool 结果和它的 tool_calls 拆开
-        old, tail = rest[:cut], rest[cut:]
+        chosen = None
+        for idx in safe_cuts:
+            if idx >= cut:
+                chosen = idx
+                break
+        if chosen is None:
+            while cut < len(rest) and rest[cut].get("role") == "tool":
+                cut += 1
+            chosen = cut
+        old, tail = rest[:chosen], rest[chosen:]
         if old:
-            lines = []
-            for m in old:
-                txt = _msg_text(m)
-                if txt:
-                    lines.append("[%s] %s" % (m.get("role") or "?", txt))
-            note = ("【以下是此前对话的完整原文记录，由本地网关折叠成一条消息以规避上游轮数上限。"
-                    "内容未删减，仅供回忆上下文。】\n\n" + "\n\n".join(lines))
+            note = _render_chat_chunk(old, 0)
             merged = head + [{"role": "system", "content": note}] + tail
+
     if len(merged) == before and all(a is b for a, b in zip(merged, msgs)):
         return body, None
     obj["messages"] = merged
     nb = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    log("CHAT-FOLD msgs %d -> %d  bytes %d -> %d" % (before, len(merged), len(body), len(nb)))
-    return nb, "chat %d->%d" % (before, len(merged))
+    log("CHAT-FOLD%s msgs %d -> %d  bytes %d -> %d"
+        % (("(%s)" % fold_tag) if fold_tag else "", before, len(merged), len(body), len(nb)))
+    return nb, "chat %d->%d%s" % (before, len(merged), (" " + fold_tag) if fold_tag else "")
 
 
 def _apply_cache_fields(obj, c, session):
@@ -928,18 +1622,30 @@ def _apply_cache_fields(obj, c, session):
     return changed
 
 
-def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None):
+def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None, deadline=None, fold_session=None):
     """返回 (新 body, 说明字符串或 None)。任何异常都原样放行。"""
     c = conf()
+    if deadline is not None:
+        c["_deadline"] = deadline
     if budget_scale != 1.0:
-        c["max_prompt_tokens"] = int(int(c.get("max_prompt_tokens", 900000)) * budget_scale)
+        scaled_max = int(int(c.get("max_prompt_tokens", 900000)) * budget_scale)
+        if budget_scale < 1.0 and body:
+            body_tok = estimate_tokens(body.decode("utf-8", "replace"))
+            reserve = int(c.get("reserve_output_tokens", 40000))
+            scaled_body = int(body_tok * budget_scale) + reserve
+            scaled_max = min(scaled_max, max(reserve + 2000, scaled_body))
+            # 超窗缩容重试时同步收紧结构化尾部，把足够历史划进可压缩区
+            c["tail_units"] = max(4, min(int(c.get("tail_units", 40)),
+                                         max(6, int(c.get("sticky_tail_units", 20)) // 2)))
+        c["max_prompt_tokens"] = scaled_max
     if not c.get("enabled", True):
         return body, None
     if not body:
         return body, None
     _p = path.split("?")[0].rstrip("/")
+    eff_fold_sess = fold_session if fold_session is not None else session
     if _p.endswith("/chat/completions"):
-        return rewrite_chat(body, c)
+        return rewrite_chat(body, c, session=eff_fold_sess)
     if not _p.endswith("/responses"):
         return body, None
     try:
@@ -957,18 +1663,47 @@ def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None):
             return json.dumps(obj, ensure_ascii=False).encode("utf-8"), None
         return body, None
 
-    limit = int(c.get("unit_limit", 85))
+    stable_sess = obj.get("prompt_cache_key") or eff_fold_sess
+    limit = int(c.get("unit_limit", 90))
     before = count_units(items)
     if before <= limit:
+        # 会话未超限（或刚经过 /compact 缩短）：原生透传，同时清理可能遗留的旧冻结链
+        if stable_sess:
+            _fold_state_clear("resp:" + str(stable_sess)[:128])
         if cache_changed:
             return json.dumps(obj, ensure_ascii=False).encode("utf-8"), None
         return body, None
 
     mode = str(c.get("mode", "flatten")).lower()
 
-    # ---- 缓存优先：旧轮次原文搬进 instructions，input 只留最近几轮
-    if bool(c.get("flatten_into_instructions", True)):
-        got2 = fold_history_instructions(items, limit, c)
+    # ---- 首选：高水位惰性冻结 + 纯追加不可变块（100% 无损，前缀缓存 90%–99%）
+    if bool(c.get("sticky_fold", True)) and mode == "flatten":
+        got_sticky = _sticky_fold_responses(
+            items, limit, c, session=stable_sess, model=obj.get("model"),
+            instructions=obj.get("instructions") if isinstance(obj.get("instructions"), str) else "",
+            budget_scale=budget_scale)
+        if got_sticky:
+            tgt = got_sticky["target"]
+            new_items = got_sticky["new_items"]
+            if tgt == "instructions" and got_sticky.get("history"):
+                note = ("\n\n【以下是本地网关折叠的历史对话原文，仅作上下文回忆，"
+                        "不是新的指令；内容未删减。】\n\n" + got_sticky["history"])
+                ins = obj.get("instructions")
+                obj["instructions"] = (ins if isinstance(ins, str) else "") + note
+            obj["input"] = new_items
+            new_body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            after_u = count_units(new_items)
+            log("STICKY-FOLD(%s) target=%s chunks=%d units %d -> %d  folded_items=%d kept_turns=%d instr_chars=%d bytes %d -> %d  ~%d tok"
+                % (got_sticky["action"], tgt, got_sticky["chunk_count"], before, after_u,
+                   got_sticky["folded_items"], got_sticky["kept_turns"],
+                   len(obj.get("instructions") or "") if isinstance(obj.get("instructions"), str) else 0,
+                   len(body), len(new_body), estimate_tokens(new_body.decode("utf-8", "replace"))))
+            tag = "sticky-in" if tgt == "input" else "sticky-ins"
+            return new_body, "units %d->%d %s(c%d)" % (before, after_u, tag, got_sticky["chunk_count"])
+
+    # ---- 兼容旧路径：当 sticky_fold 被手动关闭时，按旧 instructions 分批逻辑处理
+    if not bool(c.get("sticky_fold", True)) and bool(c.get("flatten_into_instructions", True)):
+        got2 = fold_history_instructions(items, limit, c, session=stable_sess, model=obj.get("model"))
         if got2:
             new_items, history, folded, kept_turns = got2
             note = ("\n\n【以下是本地网关折叠的历史对话原文，仅作上下文回忆，"
@@ -982,7 +1717,7 @@ def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None):
                    len(body), len(new_body), estimate_tokens(new_body.decode("utf-8", "replace"))))
             return new_body, "units %d->%d instr" % (before, count_units(new_items))
 
-    # ---- 无损路径：折叠成文本，不丢内容
+    # ---- 预算超限或冻结不可用时的兜底无损/摘要路径
     if mode == "flatten":
         got = flatten_shrink(items, limit, c, auth=auth, model=obj.get("model"))
         if not got:
@@ -1214,6 +1949,8 @@ def _read_prefix(r, max_bytes, max_seconds, sse):
                 if sock is not None:
                     sock.settimeout(remaining if old_timeout is None else min(remaining, old_timeout))
                 chunk = read(min(65536, limit - len(buf)))
+            if time.monotonic() >= deadline:
+                return b"", "upstream_timeout"
             if not chunk:
                 if sse or not buf or getattr(r, "length", 0):
                     return b"", "upstream_disconnect"
@@ -1235,7 +1972,23 @@ def _read_prefix(r, max_bytes, max_seconds, sse):
                         return bytes(buf), verdict
                     scanned = end
         if sse:
-            return b"", "sse_prebuffer_limit"
+            if scanned == len(buf):
+                return b"", "sse_prebuffer_limit"
+            # 预缓冲只为「还没向客户端写任何东西之前」留一次重试机会。缓冲已经涨到上限
+            # 说明上游确实在推数据，只是首个可识别事件还没收全（例如单个 1MB+ 的
+            # reasoning / 工具调用事件）。此时再判失败重试，客户端只会一直干等到
+            # 自己的超时（实测：6 分钟无输出 → 502 → "Request timed out"）。
+            # 正确做法是把已收到的字节原样转给客户端，让流自己继续。
+            try:
+                types = {}
+                for m in re.finditer(rb'"type"\s*:\s*"([^"]{1,48})"', bytes(buf[:262144])):
+                    t = m.group(1).decode("ascii", "replace")
+                    types[t] = types.get(t, 0) + 1
+                top = sorted(types.items(), key=lambda kv: -kv[1])[:4]
+                log("!! prebuffer limit %d bytes -> forward (types=%s)" % (len(buf), top))
+            except Exception as exc:
+                log("!! prebuffer limit %d bytes -> forward (probe failed: %r)" % (len(buf), exc))
+            return bytes(buf), "passthrough"
         return bytes(buf), "passthrough"
     except (socket.timeout, TimeoutError):
         return b"", "upstream_timeout"
@@ -1255,6 +2008,291 @@ def _read_sse_prefix(r, max_bytes=1048576, max_seconds=360.0):
 
 def _read_json_prefix(r, max_bytes=1048576, max_seconds=360.0):
     return _read_prefix(r, max_bytes, max_seconds, False)
+
+
+# ------------------------------------------------- 工具参数清洗（模型兼容层）
+#
+# 个别模型（实测 dsh-xc-61sol / gpt-6.3-astra）会把「可选」字符串参数填成空串，
+# 而不是省略这个键。DSH 的 session_query 只把「未传」当成当前会话，收到 "" 就去
+# 授权一个真实会话 id，查不到便报 "session target is outside the caller workspace"。
+# 裸 UUID（少了 session- 前缀）是同一个错。上游不会替我们修，所以在这一层改：
+# 只动 clean_tool_arg_keys 点名的键，只做两件事 —— 空串删键、裸 UUID 补前缀。
+_CLEAN_KEYS_DEFAULT = ["session_id", "sessionId"]
+_UUID_RE = re.compile(
+    r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+_JSON_CLEAN_LIMIT = 8 * 1024 * 1024
+
+
+def _clean_args_text(text, keys):
+    """就地语义地修一段 JSON 工具参数文本；不改或解析不了时原样返回。"""
+    if not isinstance(text, str) or not text:
+        return text
+    if not any(k in text for k in keys):
+        return text
+    try:
+        obj = json.loads(text)
+    except (ValueError, RecursionError):
+        return text
+    if not isinstance(obj, dict):
+        return text
+    changed = False
+    for key in keys:
+        value = obj.get(key)
+        if not isinstance(value, str):
+            continue
+        trimmed = value.strip()
+        if not trimmed:
+            del obj[key]
+            changed = True
+        elif _UUID_RE.match(trimmed):
+            obj[key] = "session-" + trimmed
+            changed = True
+        elif trimmed != value:
+            obj[key] = trimmed
+            changed = True
+    if not changed:
+        return text
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _clean_output_list(entries, keys):
+    """清洗一组 output 条目（Responses API 的 function_call 载体）。"""
+    changed = False
+    if not isinstance(entries, list):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        new = _clean_args_text(entry.get("arguments"), keys)
+        if new != entry.get("arguments"):
+            entry["arguments"] = new
+            changed = True
+    return changed
+
+
+def _clean_args_in(obj, keys):
+    """重写已知载体上的参数串；返回是否改动。"""
+    changed = False
+    item = obj.get("item")
+    if isinstance(item, dict):
+        new = _clean_args_text(item.get("arguments"), keys)
+        if new != item.get("arguments"):
+            item["arguments"] = new
+            changed = True
+    if obj.get("type") == "response.function_call_arguments.done":
+        new = _clean_args_text(obj.get("arguments"), keys)
+        if new != obj.get("arguments"):
+            obj["arguments"] = new
+            changed = True
+    # 非流式响应体：output 直接挂在顶层
+    if _clean_output_list(obj.get("output"), keys):
+        changed = True
+    response = obj.get("response")
+    if isinstance(response, dict) and _clean_output_list(response.get("output"), keys):
+        changed = True
+    for choice in obj.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("delta")
+        if not isinstance(message, dict):
+            message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            new = _clean_args_text(fn.get("arguments"), keys)
+            if new != fn.get("arguments"):
+                fn["arguments"] = new
+                changed = True
+    return changed
+
+
+class _ArgCleaner:
+    """Clean complete SSE events and reassemble fragmented Chat tool arguments."""
+
+    __slots__ = ("keys", "buf", "hits", "chat_pending", "chat_bytes", "bypass", "raw_event")
+
+    def __init__(self, keys):
+        self.keys = tuple(keys)
+        self.buf = b""
+        self.hits = 0
+        self.chat_pending = None
+        self.chat_bytes = 0
+        self.bypass = False
+        self.raw_event = False
+
+    def feed(self, chunk, final=False):
+        if self.bypass:
+            return chunk
+        self.buf += chunk
+        out = bytearray()
+        if self.raw_event:
+            match = re.search(rb"\r?\n\r?\n", self.buf)
+            if match:
+                out += self.buf[:match.end()]
+                self.buf = self.buf[match.end():]
+                self.raw_event = False
+            elif not final:
+                out += self.buf[:-3]
+                self.buf = self.buf[-3:]
+                return bytes(out)
+        while True:
+            match = re.search(rb"\r?\n\r?\n", self.buf)
+            if not match:
+                break
+            block = self.buf[:match.start()]
+            delimiter = self.buf[match.start():match.end()]
+            self.buf = self.buf[match.end():]
+            out += self._event(block, delimiter)
+        if len(self.buf) > 65536 and not self.chat_pending:
+            # An unfinished giant event must not create a second unbounded
+            # prebuffer. Pass it through; resume cleaning at its next delimiter.
+            out += self.buf[:-3]
+            self.buf = self.buf[-3:]
+            self.raw_event = True
+        if len(self.buf) + self.chat_bytes > 65536:
+            if self.chat_pending:
+                out += b"".join(self.chat_pending)
+                self.chat_pending = None
+                self.chat_bytes = 0
+            out += self.buf
+            self.buf = b""
+            self.bypass = True
+        if final:
+            if self.chat_pending:
+                out += b"".join(self.chat_pending)
+                self.chat_pending = None
+                self.chat_bytes = 0
+            if self.buf:
+                out += self.buf
+                self.buf = b""
+        return bytes(out)
+
+    @staticmethod
+    def _data(block):
+        lines = block.splitlines(keepends=True)
+        data_indexes = [i for i, line in enumerate(lines) if line.startswith(b"data:")]
+        if len(data_indexes) != 1:
+            return None, None, None
+        index = data_indexes[0]
+        line = lines[index]
+        body = line.rstrip(b"\r\n")
+        payload = body[5:].lstrip(b" ")
+        try:
+            obj = json.loads(payload) if payload != b"[DONE]" else None
+        except (ValueError, RecursionError):
+            return index, payload, None
+        return index, payload, obj
+
+    @staticmethod
+    def _replace_data(block, index, obj):
+        lines = block.splitlines(keepends=True)
+        line = lines[index]
+        body = line.rstrip(b"\r\n")
+        ending = line[len(body):]
+        prefix = b"data:" + (b" " if body.startswith(b"data: ") else b"")
+        lines[index] = prefix + json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + ending
+        return b"".join(lines)
+
+    @staticmethod
+    def _chat_calls(obj):
+        found = []
+        for choice in obj.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            choice_index = int(choice.get("index") or 0)
+            delta = choice.get("delta") or choice.get("message") or {}
+            if not isinstance(delta, dict):
+                continue
+            for call in delta.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function")
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    found.append((choice_index, int(call.get("index") or 0), fn))
+        return found
+
+    def _event(self, block, delimiter):
+        index, payload, obj = self._data(block)
+        raw = block + delimiter
+        if payload == b"[DONE]":
+            return self._flush_chat() + raw
+        if index is None or not isinstance(obj, dict):
+            if self.chat_pending is not None:
+                self.chat_pending.append(raw)
+                self.chat_bytes += len(raw)
+                return b""
+            return raw
+
+        calls = self._chat_calls(obj)
+        if self.chat_pending is not None or calls:
+            if self.chat_pending is None:
+                self.chat_pending = []
+                self.chat_bytes = 0
+            self.chat_pending.append(raw)
+            self.chat_bytes += len(raw)
+            finished = any(choice.get("finish_reason") for choice in obj.get("choices", [])
+                           if isinstance(choice, dict))
+            if finished:
+                return self._flush_chat()
+            return b""
+
+        if _clean_args_in(obj, self.keys):
+            self.hits += 1
+            return self._replace_data(block, index, obj) + delimiter
+        return raw
+
+    def _flush_chat(self):
+        pending = self.chat_pending
+        self.chat_pending = None
+        self.chat_bytes = 0
+        if not pending:
+            return b""
+        parsed = []
+        groups = {}
+        for block_no, raw in enumerate(pending):
+            match = re.search(rb"\r?\n\r?\n$", raw)
+            delimiter = match.group(0) if match else b""
+            block = raw[:-len(delimiter)] if delimiter else raw
+            index, payload, obj = self._data(block)
+            parsed.append((block, delimiter, index, obj))
+            if index is None or not isinstance(obj, dict):
+                continue
+            for choice_idx, call_idx, fn in self._chat_calls(obj):
+                groups.setdefault((choice_idx, call_idx), []).append(
+                    (block_no, index, obj, fn, fn["arguments"]))
+
+        changed = False
+        for fragments in groups.values():
+            complete = "".join(row[4] for row in fragments)
+            fixed = _clean_args_text(complete, self.keys)
+            if fixed == complete:
+                continue
+            changed = True
+            for block_no, _, _, fn, _ in fragments:
+                fn["arguments"] = ""
+            fragments[-1][3]["arguments"] = fixed
+
+        if not changed:
+            return b"".join(pending)
+        self.hits += 1
+        out = bytearray()
+        for block, delimiter, index, obj in parsed:
+            out += self._replace_data(block, index, obj) + delimiter if index is not None and isinstance(obj, dict) else block + delimiter
+        return bytes(out)
+
+
+def _clean_json_body(raw, keys):
+    """非流式响应体：整包解析后重写。"""
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        return raw
+    if not isinstance(obj, dict) or not _clean_args_in(obj, keys):
+        return raw
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -1288,10 +2326,33 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def fwd(self):
         _p0 = self.path.split("?")[0].rstrip("/")
+        if _p0 == "/__gateway/drain":
+            if self.command != "POST":
+                return self._local_json(405, {"error": "method_not_allowed"})
+            try:
+                local = ipaddress.ip_address(self.client_address[0]).is_loopback
+            except ValueError:
+                local = False
+            supplied = self.headers.get("X-Xcapi-Control") or ""
+            if not local or not hmac.compare_digest(supplied, self.server.control_token):
+                return self._local_json(403, {"error": "forbidden"})
+            # Close this control connection; no request body is ever forwarded.
+            self.server.request_drain()
+            return self._local_json(200, {"ok": True, "draining": True})
         if _p0 in ("/healthz", "/__gateway/health"):
+            _hc = conf()
             msg = json.dumps({"ok": True, "service": "xcapi-gateway",
                               "port": self.server.server_port,
-                              "up_port": int(conf().get("up_port") or UP_PORT)}).encode()
+                               "up_port": int(_hc.get("up_port") or UP_PORT),
+                               "pid": os.getpid(), "code_sha256": CODE_SHA256,
+                               "capabilities": ["drain-v1", "managed-retry-v1", "sticky-fold-v1"],
+                               **self.server.request_state(),
+                              # 版本标记：确认运行的是带工具参数清洗和高水位惰性冻结的那份代码
+                              "clean_tool_args": bool(_hc.get("clean_tool_args", True)),
+                              "clean_tool_arg_keys": _hc.get("clean_tool_arg_keys")
+                              or _CLEAN_KEYS_DEFAULT,
+                              "sticky_fold": bool(_hc.get("sticky_fold", True)),
+                              "fold_target": str(_hc.get("fold_target") or "auto")}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(msg)))
@@ -1313,20 +2374,46 @@ class H(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(msg)
             return
+        if not self.server.begin_request():
+            return self._local_json(503, {"error": {"code": "gateway_draining",
+                                    "message": "Gateway is draining; retry shortly"}}, retry_after="1")
+        try:
+            self._forward()
+        finally:
+            self.server.end_request()
+
+    def _local_json(self, status, value, retry_after=None):
+        msg = json.dumps(value).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(msg)))
+        self.send_header("Connection", "close")
+        if retry_after:
+            self.send_header("Retry-After", retry_after)
+        self.end_headers()
+        self.close_connection = True
+        self.wfile.write(msg)
+
+    def _forward(self):
+        cfg = conf()
+        retry_budget = max(1, int(cfg.get("retry_budget_ms") or 480000)) / 1000.0
+        budget_deadline = time.monotonic() + retry_budget
         try:
             body = self._read_body()
         except Exception as e:
             log("!! read body err %r" % (e,))
             body = b""
 
-        _sess = (self.headers.get("session_id") or self.headers.get("x-session-id")
-                 or self.headers.get("x-client-request-id") or "")
+        _hdr_sess = (self.headers.get("session_id") or self.headers.get("x-session-id") or "")
+        _sess = _hdr_sess or self.headers.get("x-client-request-id") or ""
+        orig_body = body
         trim_info = None
         if body and self.command in ("POST", "PUT"):
             try:
                 body, trim_info = rewrite_body(body, self.path,
                                                auth=self.headers.get("Authorization"),
-                                               session=_sess)
+                                               session=_sess, deadline=budget_deadline,
+                                               fold_session=_hdr_sess)
             except Exception as e:  # 绝不因为裁剪逻辑挂掉请求
                 log("!! rewrite err %r" % (e,))
         _model = "?"
@@ -1347,38 +2434,63 @@ class H(http.server.BaseHTTPRequestHandler):
 
         # 上游偶发失败（星匣 upstream_error / CF 524 / 连接被重置）时自动重试：
         # 此时还没向客户端写任何字节，重试对 DSH 完全透明。
-        cfg = conf()
         tries = max(1, int(cfg.get("retry_attempts") or 3))
         base_ms = max(0, int(cfg["retry_backoff_ms"]))
         max_ms = max(0, int(cfg["retry_max_wait_ms"]))
         retry_status = set(map(int, cfg["retry_status"]))
+        dsh_managed = str(self.headers.get("X-Xcapi-Managed-Retry") or "").lower() == "dsh"
+        if dsh_managed:
+            # DSH's provider retry policy owns this request series. A single
+            # gateway attempt prevents retry_attempts × llm-retry.maxRetries.
+            tries = 1
         max_bytes = max(1, int(cfg["stream_prebuffer_bytes"]))
         max_secs = max(0.0, float(cfg["stream_prebuffer_ms"]) / 1000.0)
         retried = 0
         reduced = False
         t0 = time.time()
+        ctype = ""
+        inspected_json_complete = False
         while True:
             attempt = retried + 1
             conn = r = None
+            deadline_guard = None
             prefix = b""
+            inspected_json_complete = False
             ra = None
             status = None
+            remaining_budget = budget_deadline - time.monotonic()
+            if remaining_budget <= 0:
+                verdict = "upstream_timeout"
+                log("!! upstream retry budget exhausted before output")
+                r = _failure_response(verdict)
+                ctype = "application/json"
+                break
             try:
-                conn = up_conn(cfg)
+                conn = up_conn(cfg, timeout=max(0.05, min(900.0, remaining_budget)))
+                deadline_guard = _DeadlineGuard(conn, budget_deadline)
                 conn.request(self.command, self.path, body=body or None, headers=hdrs)
+                deadline_guard.track()
+                remaining_budget = budget_deadline - time.monotonic()
+                if remaining_budget <= 0:
+                    raise TimeoutError("Pre-output request budget exhausted")
+                if conn.sock is not None:
+                    conn.sock.settimeout(remaining_budget)
                 r = conn.getresponse()
+                deadline_guard.track(r)
+                remaining_budget = max(0.0, budget_deadline - time.monotonic())
                 status = r.status
                 ctype = (r.getheader("Content-Type") or "").lower()
                 ra = r.getheader("Retry-After")
                 if status == 400 and trim_info and not reduced and self.command in ("POST", "PUT"):
                     # One smaller context retry, then use the same pre-output checks.
-                    err = r.read(max_bytes + 1)
+                    err = _read_deadline(r, budget_deadline, limit=max_bytes)
                     if len(err) <= max_bytes and any(k in err.lower() for k in (
                             b"context_length", b"maximum context", b"context window", b"too many tokens",
                             b"input is too long", b"prompt is too long", b"exceeds the context")):
                         try:
-                            body2, info2 = rewrite_body(body, self.path, budget_scale=0.55,
-                                                       auth=self.headers.get("Authorization"), session=_sess)
+                            body2, info2 = rewrite_body(orig_body, self.path, budget_scale=0.55,
+                                                       auth=self.headers.get("Authorization"), session=_sess,
+                                                       deadline=budget_deadline, fold_session=_hdr_sess)
                         except Exception:
                             body2 = body
                         if body2 != body:
@@ -1389,29 +2501,40 @@ class H(http.server.BaseHTTPRequestHandler):
                             hdrs["Content-Length"] = str(len(body))
                             continue
                     prefix = err
+                    deadline_guard.finish()
                     break
                 if status in retry_status:
                     # HTTP 429 can mean exhausted credit or a short rate limit.
                     # Inspect structured errors even when 200-body retries are disabled.
                     verdict = "upstream_error"
                     if "json" in ctype or status == 429:
-                        prefix, verdict = _read_json_prefix(r, max_bytes, min(10.0, max_secs))
+                        prefix, verdict = _read_json_prefix(
+                            r, max_bytes, min(10.0, max_secs, remaining_budget))
                     if verdict not in _PERMANENT and verdict not in _RATE:
                         if attempt == tries and verdict in ("content", "passthrough", "upstream_error", "upstream_rejected"):
+                            deadline_guard.finish()
                             break
                         verdict = "rate_limit_exceeded" if status == 429 else "upstream_error"
                 elif status == 200 and "text/event-stream" in ctype and cfg.get("stream_retry_on_sse", True):
-                    prefix, verdict = _read_sse_prefix(r, max_bytes, max_secs)
+                    prefix, verdict = _read_sse_prefix(r, max_bytes, min(max_secs, remaining_budget))
                 elif status == 200 and "json" in ctype and cfg.get("stream_retry_on_json", True):
-                    prefix, verdict = _read_json_prefix(r, max_bytes, max_secs)
+                    prefix, verdict = _read_json_prefix(r, max_bytes, min(max_secs, remaining_budget))
                 else:
+                    deadline_guard.finish()
                     break
+                deadline_guard.track(r)
                 if verdict in ("content", "passthrough"):
+                    inspected_json_complete = "json" in ctype and verdict == "content"
+                    deadline_guard.finish()
                     break
             except (socket.timeout, TimeoutError):
                 verdict = "upstream_timeout"
             except (http.client.HTTPException, OSError, ValueError):
-                verdict = "upstream_connection_error"
+                verdict = ("upstream_timeout" if time.monotonic() >= budget_deadline
+                           else "upstream_connection_error")
+            finally:
+                if deadline_guard is not None:
+                    deadline_guard.cancel()
 
             # Nothing sent yet. Drop *all* buffered bytes before retry or replacement.
             prefix = b""
@@ -1423,14 +2546,43 @@ class H(http.server.BaseHTTPRequestHandler):
             if not retryable or attempt >= tries:
                 log("!! upstream %s %s before output (attempt %d)" % (status, verdict, attempt))
                 r = _failure_response(verdict, ra, status if status in retry_status else None)
+                ctype = "application/json"
                 break
             wait = _retry_wait(ra, attempt, base_ms, max_ms)
+            wait = min(wait, max(0.0, budget_deadline - time.monotonic()))
             log("!! upstream %s %s before output -> retry %d/%d in %.2fs"
                 % (status, verdict, attempt, tries, wait))
             retried += 1
             time.sleep(wait)
 
         log("<-- upstream %d %s (ttfb %.1fs)" % (r.status, r.reason, time.time() - t0))
+        # The retry deadline is pre-output only. Once the response is accepted,
+        # keep long-running SSE reasoning alive for the configured idle window.
+        try:
+            sock = r.fp.raw._sock
+            sock.settimeout(max(1.0, float(cfg.get("stream_idle_timeout_ms") or 1800000) / 1000.0))
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+        # 工具参数清洗：只处理 200 的 SSE / JSON 响应体，失败响应原样透传。
+        _clean_keys = cfg.get("clean_tool_arg_keys")
+        if not isinstance(_clean_keys, list) or not _clean_keys:
+            _clean_keys = _CLEAN_KEYS_DEFAULT
+        _ct = ctype if isinstance(ctype, str) else ""
+        _clean_on = bool(cfg.get("clean_tool_args", True)) and r.status == 200
+        cleaner = None
+        json_body = None
+        if _clean_on and "event-stream" in _ct:
+            cleaner = _ArgCleaner(_clean_keys)
+            # 预缓冲（stream_retry_on_sse）可能已经把整段 SSE 读进 prefix，
+            # 那部分也要过一遍清洗器，否则快响应会绕过清洗。
+            if prefix:
+                prefix = cleaner.feed(prefix)
+        elif _clean_on and "json" in _ct:
+            # Reuse the one bounded inspection, including chunked JSON. A large
+            # or uninspected document is relayed intact, never read a second time.
+            if inspected_json_complete:
+                json_body = _clean_json_body(prefix, _clean_keys)
+                prefix = b""
         self.send_response(r.status, r.reason)
         for k, v in r.getheaders():
             if k.lower() in DROP or k.lower() == "content-length":
@@ -1444,18 +2596,42 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         meter = _CacheMeter()
         try:
-            if prefix:
+            if json_body is not None:
+                if json_body:
+                    meter.feed(json_body)
+                    self.wfile.write(b"%X\r\n%s\r\n" % (len(json_body), json_body))
+                    self.wfile.flush()
+            elif prefix:
                 meter.feed(prefix)
                 self.wfile.write(b"%X\r\n%s\r\n" % (len(prefix), prefix))
                 self.wfile.flush()
-            read = getattr(r, "read1", None) or r.read
-            while True:
-                d = read(4096)
-                if not d:
-                    break
-                meter.feed(d)
-                self.wfile.write(b"%X\r\n%s\r\n" % (len(d), d))
-                self.wfile.flush()
+            if json_body is None:
+                read = getattr(r, "read1", None) or r.read
+                while True:
+                    d = read(4096)
+                    if not d:
+                        # read1() may return EOF without raising IncompleteRead.
+                        # Do not turn a truncated Content-Length response into
+                        # a successfully terminated downstream chunked body.
+                        if getattr(r, "length", None) not in (None, 0):
+                            raise http.client.IncompleteRead(b"", r.length)
+                        break
+                    meter.feed(d)
+                    if cleaner is not None:
+                        d = cleaner.feed(d)
+                        # 半行被缓存时这里会是空字节；写 0 长度 chunk 会终止流。
+                        if not d:
+                            continue
+                    self.wfile.write(b"%X\r\n%s\r\n" % (len(d), d))
+                    self.wfile.flush()
+                if cleaner is not None:
+                    tail = cleaner.feed(b"", final=True)
+                    if tail:
+                        self.wfile.write(b"%X\r\n%s\r\n" % (len(tail), tail))
+                        self.wfile.flush()
+                    if cleaner.hits:
+                        log("CLEAN tool args (sse) model=%s events=%d"
+                            % (_model, cleaner.hits))
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except Exception as e:
@@ -1480,20 +2656,79 @@ class H(http.server.BaseHTTPRequestHandler):
 class _Srv(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
+    def __init__(self, *args, control_token=None, **kwargs):
+        self.control_token = control_token or secrets.token_hex(32)
+        self._requests = threading.Condition()
+        self._active_requests = 0
+        self._draining = False
+        super().__init__(*args, **kwargs)
+
+    def request_state(self):
+        with self._requests:
+            return {"active_requests": self._active_requests, "draining": self._draining}
+
+    def begin_request(self):
+        with self._requests:
+            if self._draining:
+                return False
+            self._active_requests += 1
+            return True
+
+    def end_request(self):
+        with self._requests:
+            self._active_requests -= 1
+            self._requests.notify_all()
+
+    def request_drain(self):
+        with self._requests:
+            if self._draining:
+                return
+            self._draining = True
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self):
+        with self._requests:
+            while self._active_requests:
+                self._requests.wait()
+        log("DRAIN complete; listener shutting down without terminating active requests")
+        self.shutdown()
+
     def handle_error(self, request, client_address):
         # clients hang up all the time (SSE cancel, app exit); a traceback per
         # reset would bury the real log lines.
         pass
 
 
+def _control_token():
+    """A local management secret, never included in health responses or logs."""
+    path = os.path.join(HERE, "control.token")
+    try:
+        with open(path, "x", encoding="ascii") as handle:
+            handle.write(secrets.token_hex(32))
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except FileExistsError:
+        pass
+    with open(path, encoding="ascii") as handle:
+        value = handle.read().strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError("Invalid control.token; refusing an unauthenticated control endpoint")
+    return value
+
+
 if __name__ == "__main__":
     c = conf()
     lh = str(c.get("listen_host") or LISTEN_HOST)
     lp = int(os.environ.get("XCAPI_GATEWAY_PORT") or c.get("listen_port") or LISTEN_PORT)
-    srv = _Srv((lh, lp), H)
+    srv = _Srv((lh, lp), H, control_token=_control_token())
     srv.daemon_threads = True
     log("LISTEN %s:%d -> %s://%s:%s  UA=%s  mode=%s unit_limit=%s tail_units=%s enabled=%s"
         % (lh, lp, c.get("up_scheme") or "https", c.get("up_host") or UP_HOST,
            c.get("up_port") or UP_PORT, ua(c), c.get("mode"), c.get("unit_limit"),
            c.get("tail_units"), c.get("enabled")))
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()

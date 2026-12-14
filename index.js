@@ -10,7 +10,7 @@
 // file or a dead Python must never take the harness down with it.
 
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
@@ -22,10 +22,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const HOME = os.homedir()
 const LOCAL = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local')
 const PAYLOAD = path.join(HERE, 'gateway')
-const FILES = ['gateway.py', 'run.py', 'gateway_config.json']
-const BRIDGE_FILES = ['gateway.py', 'run.py', 'config_watch.py', 'magpie_discover.py']
+const FILES = ['gateway.py', 'run.py', 'lifecycle.py', 'manage.ps1', 'safe_gateway.ps1', 'gateway_config.json']
+const BRIDGE_FILES = ['gateway.py', 'run.py', 'lifecycle.py', 'manage.ps1', 'safe_gateway.ps1', 'config_watch.py', 'magpie_discover.py']
 const STREAM_TIMEOUT_MIN_MS = 30 * 60 * 1000
 const ESCALATION_TOOLS = ['write', 'edit', 'apply_patch', 'pwsh', 'bash']
+const SESSION_TOOLS = ['session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read']
 
 // The model sometimes emits `sandbox_permissions` together with an empty or
 // missing `justification`. With approvals disabled, nothing can prompt the
@@ -57,6 +58,86 @@ export function sanitizeEscalationArgs(args) {
   return args
 }
 
+// 会话搜索类工具（session_*）的兼容清洗：部分模型（如 gpt-6.3-astra）会把所有可选参数
+// 填成空串 ""、空数组 [] 或 null 而不是省略键，导致严格校验报错。
+// 仅按工具 schema 清洗明确声明且非 required 的可选字段，绝不改动必填或未声明字段。
+const BARE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const SESSION_ID_SINGLE_KEYS = new Set(['session_id', 'sessionId'])
+const SESSION_ID_ARRAY_KEYS = new Set(['session_ids', 'parent_session_ids'])
+
+export function sanitizeSessionArgs(args, tool) {
+  if (!args || typeof args !== 'object' || Array.isArray(args) || !/^session_/.test(tool?.name || '')) return args
+  const schema = tool.parameters
+  if (!schema || schema.type !== 'object' || schema.oneOf || schema.anyOf || schema.allOf || schema.$ref) return args
+  const props = schema.properties
+  if (!props || typeof props !== 'object') return args
+  const required = new Set(Array.isArray(schema.required) ? schema.required : [])
+  let result = args
+  const cloneIfNeeded = () => {
+    if (result === args) result = { ...args }
+  }
+
+  for (const [key, field] of Object.entries(props)) {
+    if (!field || typeof field !== 'object' || required.has(key) || !Object.hasOwn(args, key)) continue
+    const value = args[key]
+    if (value === undefined || value === null) {
+      cloneIfNeeded()
+      delete result[key]
+      continue
+    }
+    if (field.type === 'string') {
+      if (typeof value !== 'string') continue
+      const text = value.trim()
+      if (!text) {
+        cloneIfNeeded()
+        delete result[key]
+      } else if (SESSION_ID_SINGLE_KEYS.has(key) && BARE_UUID_RE.test(text)) {
+        cloneIfNeeded()
+        result[key] = `session-${text}`
+      }
+    } else if (field.type === 'array') {
+      if (!Array.isArray(value)) continue
+      const isIdArray = SESSION_ID_ARRAY_KEYS.has(key)
+      let arrayChanged = false
+      const cleaned = []
+      for (const item of value) {
+        if (item === undefined || item === null) {
+          arrayChanged = true
+          continue
+        }
+        if (typeof item === 'string') {
+          const text = item.trim()
+          if (!text) {
+            arrayChanged = true
+            continue
+          }
+          if (isIdArray && BARE_UUID_RE.test(text)) {
+            cleaned.push(`session-${text}`)
+            arrayChanged = true
+          } else {
+            cleaned.push(item)
+          }
+        } else {
+          cleaned.push(item)
+        }
+      }
+      if (cleaned.length === 0) {
+        cloneIfNeeded()
+        delete result[key]
+      } else if (arrayChanged) {
+        cloneIfNeeded()
+        result[key] = cleaned
+      }
+    } else if (field.type === 'integer' || field.type === 'number' || field.type === 'boolean') {
+      if (typeof value === 'string' && value.trim() === '') {
+        cloneIfNeeded()
+        delete result[key]
+      }
+    }
+  }
+  return result
+}
+
 // Wrap the file/shell tools per agent (a scoped registration shadows the
 // global one). `tools/pre-execute` cannot rewrite arguments, so a thin
 // definition-level wrapper is the supported seam.
@@ -64,30 +145,52 @@ export function installToolGuards(agent, log = () => {}) {
   const tools = agent && agent.ctx && agent.ctx.tools
   if (!tools || typeof tools.register !== 'function' || typeof tools.get !== 'function') return 0
   let installed = 0
-  for (const name of ESCALATION_TOOLS) {
+  const wrappedNames = []
+  const names = new Set([...ESCALATION_TOOLS, ...SESSION_TOOLS])
+  for (const listFn of [
+    () => tools.registrations?.getAll?.(agent),
+    () => tools.getAll?.(agent),
+    () => tools.getAll?.(),
+  ]) {
+    try {
+      for (const tool of listFn() || []) if (/^session_/.test(tool?.name || '')) names.add(tool.name)
+    } catch (e) { log(`session tool discovery: ${e && e.message ? e.message : e}`) }
+  }
+  for (const name of names) {
     let original
-    try { original = tools.get(name) } catch { original = undefined }
+    for (const getFn of [
+      () => tools.registered?.(name, agent),
+      () => tools.get(name, agent),
+      () => tools.get(name),
+    ]) {
+      try {
+        const candidate = getFn()
+        if (candidate && typeof candidate.execute === 'function') {
+          original = candidate
+          break
+        }
+      } catch { /* try next lookup */ }
+    }
     if (!original || typeof original.execute !== 'function') continue
     if (original.__xcapiSanitized) continue
     const wrapped = {
       ...original,
       async execute(args, exec) {
-        return original.execute.call(original, sanitizeEscalationArgs(args), exec)
+        const guarded = ESCALATION_TOOLS.includes(name) ? sanitizeEscalationArgs(args) : sanitizeSessionArgs(args, original)
+        return original.execute.call(original, guarded, exec)
       }
     }
     Object.defineProperty(wrapped, '__xcapiSanitized', { value: true })
     try {
       tools.register(wrapped)
       installed++
+      wrappedNames.push(name)
     } catch (e) {
       log(`tool guard ${name}: ${e && e.message ? e.message : e}`)
     }
   }
+  if (installed) log(`tool guards wrapped: ${wrappedNames.join(', ')}`)
   return installed
-}
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms))
 }
 
 // Only the supervisor may stop its own child. A busy port is not proof of ownership.
@@ -105,13 +208,111 @@ function health(port, upstreamPort, timeout = 1200) {
         try {
           const info = JSON.parse(body)
           resolve(res.statusCode === 200 && info.ok === true && info.service === 'xcapi-gateway' &&
-            info.port === port && info.up_port === upstreamPort)
+            info.port === port && info.up_port === upstreamPort ? info : null)
         } catch { resolve(false) }
       })
     })
     const deadline = setTimeout(() => { req.destroy(); resolve(false) }, timeout)
     req.on('close', () => clearTimeout(deadline))
     req.on('error', () => resolve(false))
+  })
+}
+
+function managedRetries(info) {
+  return Array.isArray(info?.capabilities) && info.capabilities.includes('managed-retry-v1')
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e?.code === 'EPERM'
+  }
+}
+
+function atomicCopy(src, dst) {
+  const temp = `${dst}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    fs.copyFileSync(src, temp, fs.constants.COPYFILE_EXCL)
+    fs.renameSync(temp, dst)
+  } finally {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp)
+  }
+}
+
+function changedCodeFiles(dest, names) {
+  for (const name of names) {
+    if (!fs.existsSync(path.join(PAYLOAD, name)) || !fs.statSync(path.join(PAYLOAD, name)).isFile()) {
+      throw new Error(`required gateway payload missing: ${name}`)
+    }
+  }
+  return names.filter(name => {
+    if (name === 'gateway_config.json') return false
+    const src = path.join(PAYLOAD, name)
+    try { return !fs.readFileSync(src).equals(fs.readFileSync(path.join(dest, name))) }
+    catch { return true }
+  })
+}
+
+function installedRuntimePresent(dest) {
+  return ['gateway.py', 'run.py', 'gateway_config.json', 'supervisor.lock', 'config_watch.lock', 'bridge_state.json']
+    .some(name => fs.existsSync(path.join(dest, name)))
+}
+
+function findPython(explicit) {
+  const executable = findPythonw(explicit)
+  if (/pythonw(?:\.exe)?$/i.test(executable)) {
+    const consoleExecutable = executable.replace(/pythonw(\.exe)?$/i, 'python$1')
+    if (fs.existsSync(consoleExecutable)) return consoleExecutable
+  }
+  return explicit && !/pythonw(?:\.exe)?$/i.test(explicit) ? explicit : 'python.exe'
+}
+
+// Run the shipped controller, never the target's legacy controller. It owns the
+// watcher/supervisor locks and authenticated drain protocol; an occupied port is
+// never permission to replace files. Only exit 0 plus a successful JSON result
+// permits the next mutation. No gateway/watcher process is killed here.
+function invokeLifecycle(dest, cfg, action, active, log) {
+  if (!active()) return Promise.resolve(false)
+  return new Promise(resolve => {
+    let child, output = '', error = '', settled = false
+    let deadline, cancellation
+    const finish = (success, detail) => {
+      if (settled) return
+      settled = true
+      clearTimeout(deadline)
+      clearInterval(cancellation)
+      if (active()) log(`${action}: ${detail}`)
+      resolve(success && active())
+    }
+    try {
+      child = spawn(findPython(cfg.pythonPath), [path.join(PAYLOAD, 'lifecycle.py'), action,
+        '--dest', dest, '--timeout', '5'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, cwd: PAYLOAD,
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } })
+      child.stdout?.setEncoding('utf8')
+      child.stderr?.setEncoding('utf8')
+      child.stdout?.on('data', chunk => {
+        if (settled) return
+        output += chunk
+        if (output.length > 65536) finish(false, 'pending/needs-manual: controller output exceeded limit')
+      })
+      child.stderr?.on('data', chunk => { error = (error + chunk).slice(-2000) })
+      child.on('error', e => finish(false, `pending/needs-manual: ${e.message}`))
+      child.on('close', code => {
+        let result
+        try { result = JSON.parse(output.trim()) } catch { /* fail closed */ }
+        const success = code === 0 && result?.success === true &&
+          (action === 'prepare-update' ? result.status === 'stopped' : ['started', 'already-running'].includes(result.status))
+        finish(success, `${result?.status || 'pending/needs-manual'}: ${result?.message || error || `controller exit ${code}`}`)
+      })
+      // prepare-update has two bounded five-second phases plus local I/O.
+      deadline = setTimeout(() => finish(false, 'pending/needs-manual: controller deadline exceeded'), 15000)
+      cancellation = setInterval(() => {
+        if (!active()) finish(false, 'disposed')
+      }, 50)
+    } catch (e) { finish(false, `pending/needs-manual: ${e.message}`) }
   })
 }
 
@@ -137,14 +338,16 @@ function ensureFiles(dest, port) {
   const copied = []
   for (const name of FILES) {
     const src = path.join(PAYLOAD, name)
-    if (!fs.existsSync(src)) continue
+    if (!fs.existsSync(src)) throw new Error(`required gateway payload missing: ${name}`)
     const dst = path.join(dest, name)
     // User settings are written once and then owned by the user; code is kept in
     // sync with the bundle so an upgrade actually takes effect.
     if (name === 'gateway_config.json') {
       if (!fs.existsSync(dst)) {
-        writeJson(dst, { ...readJson(src), listen_port: port })
-        copied.push(name)
+        try {
+          fs.writeFileSync(dst, JSON.stringify({ ...readJson(src), listen_port: port }, null, 2), { flag: 'wx' })
+          copied.push(name)
+        } catch (e) { if (e.code !== 'EEXIST') throw e }
       }
       continue
     }
@@ -154,7 +357,7 @@ function ensureFiles(dest, port) {
         fs.readFileSync(src).equals(fs.readFileSync(dst))
     } catch { same = false }
     if (!same) {
-      fs.copyFileSync(src, dst)
+      atomicCopy(src, dst)
       copied.push(name)
     }
   }
@@ -166,9 +369,13 @@ function readJson(file) {
 }
 
 function writeJson(file, value) {
-  const temp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(temp, JSON.stringify(value, null, 2))
-  fs.renameSync(temp, file)
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(temp, JSON.stringify(value, null, 2), { flag: 'wx' })
+    fs.renameSync(temp, file)
+  } finally {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp)
+  }
 }
 
 // All three writers share the same first-backup and last-write receipt.
@@ -197,7 +404,7 @@ function ensureBridgeFiles(dest, port, upstream) {
   const copied = []
   for (const name of BRIDGE_FILES) {
     const src = path.join(PAYLOAD, name)
-    if (!fs.existsSync(src)) continue
+    if (!fs.existsSync(src)) throw new Error(`required gateway payload missing: ${name}`)
     const dst = path.join(dest, name)
     let same = false
     try {
@@ -205,12 +412,16 @@ function ensureBridgeFiles(dest, port, upstream) {
         fs.readFileSync(src).equals(fs.readFileSync(dst))
     } catch { same = false }
     if (!same) {
-      fs.copyFileSync(src, dst)
+      atomicCopy(src, dst)
       copied.push(name)
     }
   }
   const cfgPath = path.join(dest, 'gateway_config.json')
-  const base = readJson(fs.existsSync(cfgPath) ? cfgPath : path.join(PAYLOAD, 'gateway_config.json'))
+  if (fs.existsSync(cfgPath)) {
+    if (!readJson(cfgPath)) throw new Error('cannot read existing bridge config')
+    return copied
+  }
+  const base = readJson(path.join(PAYLOAD, 'gateway_config.json'))
   if (!base) throw new Error('cannot read bridge config')
   const u = new URL(upstream)
   base.listen_host = '127.0.0.1'
@@ -218,8 +429,10 @@ function ensureBridgeFiles(dest, port, upstream) {
   base.up_scheme = u.protocol.replace(':', '')
   base.up_host = u.hostname
   base.up_port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80)
-  writeJson(cfgPath, base)
-  copied.push('gateway_config.json')
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify(base, null, 2), { flag: 'wx' })
+    copied.push('gateway_config.json')
+  } catch (e) { if (e.code !== 'EEXIST') throw e }
   return copied
 }
 
@@ -257,29 +470,6 @@ function freePort() {
   })
 }
 
-// DSH, Magpie and the other agent clients periodically rewrite provider files
-// back to Magpie's current port.  Rewrite every known local base URL; the
-// watcher repeats this while the clients are running, and this pass makes it
-// correct immediately.
-function rewriteLocalMagpieUrls(file, oldPort, port, log = () => {}) {
-  let text
-  try { text = fs.readFileSync(file, 'utf8') } catch { return 0 }
-  if (!oldPort || !port || Number(oldPort) === Number(port)) return 0
-  const next = `http://127.0.0.1:${port}`
-  let count = 0
-  const pattern = new RegExp(`http://(?:127\\.0\\.0\\.1|localhost):${oldPort}(?![\\w.:@-])`, 'g')
-  const updated = text.replace(pattern, () => { count++; return next })
-  if (!count) return 0
-  try {
-    saveClientText(file, text, updated)
-    log(`magpie route: ${file} -> ${next} (${count})`)
-    return 1
-  } catch (e) {
-    log(`magpie route ${file}: ${e && e.message ? e.message : e}`)
-    return 0
-  }
-}
-
 async function refreshBridgeRoutes(dest, mainPort, log, active) {
   const statePath = path.join(dest, 'bridge_state.json')
   const configPath = path.join(dest, 'gateway_config.json')
@@ -290,53 +480,15 @@ async function refreshBridgeRoutes(dest, mainPort, log, active) {
   const magpiePort = Number(state.magpie_port)
   if (!port || !magpiePort || port === magpiePort || port === mainPort ||
       port !== Number(config.listen_port) || magpiePort !== Number(config.up_port) ||
-      Number(state.main_port) !== mainPort || !await health(port, magpiePort)) return 0
+      Number(state.main_port) !== mainPort) return null
+  const info = await health(port, magpiePort)
+  if (!info) return null
   // A watcher can migrate the bridge while /healthz is in flight.
   if (!active() || JSON.stringify(state) !== JSON.stringify(readJson(statePath)) ||
       JSON.stringify(config) !== JSON.stringify(readJson(configPath))) return 0
-  wireLocalMagpieRoutes(port, state, log)
-  return port
-}
-
-function wireLocalMagpieRoutes(port, state, log) {
-  const files = [
-    path.join(HOME, '.dsh', 'settings.yaml'),
-    path.join(HOME, '.dsh', 'cordis.patch.yml'),
-    path.join(HOME, '.codex', 'config.toml'),
-    path.join(HOME, '.claude', 'settings.json'),
-    path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'),
-    path.join(HOME, '.antigravity', 'settings.json'),
-    path.join(HOME, '.config', 'opencode', 'opencode.json'),
-    path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Code', 'User', 'settings.json'),
-    path.join(HOME, '.qoder-cn', 'settings.json'),
-    path.join(HOME, '.workbuddy', 'models.json'),
-    path.join(HOME, '.workbuddy-ai', 'models.json'),
-    path.join(HOME, '.codebuddy', 'models.json')
-  ]
-  try {
-    const profiles = path.join(HOME, '.dsh', 'profiles')
-    for (const name of fs.readdirSync(profiles)) {
-      files.push(path.join(profiles, name, 'cordis.patch.yml'))
-    }
-  } catch { /* no profiles */ }
-  try {
-    const models = path.join(HOME, '.cache', 'magpie', 'models')
-    for (const name of fs.readdirSync(models)) {
-      if (name.endsWith('.json')) files.push(path.join(models, name))
-    }
-  } catch { /* no models */ }
-  let changed = 0
-  const oldPorts = new Set([
-    Number(state.magpie_port),
-    ...(state.known_magpie_ports || []).map(Number),
-    ...(state.known_bridge_ports || []).map(Number)
-  ])
-  for (const oldPort of oldPorts) {
-    if (!Number.isInteger(oldPort) || oldPort <= 0 || oldPort > 65535 ||
-        oldPort === port || oldPort === Number(state.main_port)) continue
-    for (const file of files) changed += rewriteLocalMagpieUrls(file, oldPort, port, log)
-  }
-  return changed
+  // config_watch.py is the sole writer for mutable client route files. Keeping
+  // this health refresh read-only avoids racing the Python watcher or Magpie.
+  return info
 }
 
 // Codex has no plugin hooks, but it does have a provider table. Add ours and
@@ -386,18 +538,22 @@ export function raiseStreamTimeoutIn(file, port, log = () => {}) {
     if (!m || Number(m[2]) !== port) continue
     const indent = m[1]
     let found = -1
-    for (let j = i + 1; j < lines.length; j++) {
+    let start = i
+    while (start > 0) {
+      const previous = lines[start - 1]
+      if (previous.trim() && !previous.trimStart().startsWith('#') && /^\s*/.exec(previous)[0].length < indent.length) break
+      start--
+    }
+    for (let j = start; j < lines.length; j++) {
       const line = lines[j]
-      if (!line.trim()) continue
+      if (!line.trim() || line.trimStart().startsWith('#')) continue
       const ind = (/^\s*/.exec(line) || [''])[0].length
       if (ind < indent.length) break
       if (ind === indent.length) {
         const key = /^([A-Za-z0-9_.-]+)\s*:/.exec(line.trim())
         if (!key) continue
         if (key[1] === 'streamIdleTimeoutMs') { found = j; break }
-        // `models` is a list; the same-indent provider field we want may sit
-        // after it. Skip the list and keep looking instead of stopping there.
-        if (key[1] !== 'models') break
+        // Provider fields may appear in any order, including before baseURL.
       }
     }
     if (found >= 0) {
@@ -424,53 +580,169 @@ export function raiseStreamTimeoutIn(file, port, log = () => {}) {
   return changed
 }
 
-function raiseDshStreamTimeouts(port, log) {
-  const files = [path.join(HOME, '.dsh', 'settings.yaml'), path.join(HOME, '.dsh', 'cordis.patch.yml')]
-  const profiles = path.join(HOME, '.dsh', 'profiles')
+// Retry ownership is split by boundary: the gateway retries pre-output
+// failures for ordinary clients; DSH owns model-request recovery for its own
+// calls. This marker lets the gateway avoid multiplying DSH's five retries by
+// its own retry_attempts while preserving DSH retries after a streamed failure.
+export function markDshGatewayRequests(ctx, ports = new Set(), log = () => {}) {
+  if (!ctx || typeof ctx.on !== 'function') return false
   try {
-    for (const name of fs.readdirSync(profiles)) {
-      files.push(path.join(profiles, name, 'cordis.patch.yml'))
-    }
-  } catch { /* no profiles */ }
-  let total = 0
-  for (const file of files) total += raiseStreamTimeoutIn(file, port, log)
-  return total
-}
-
-// The file rewrite above is what survives a restart. When the plugin runs
-// inside DSH, also update the live `llm-pi-ai` settings entry so the current
-// process picks the new value up without asking the user to start twice.
-export function raiseDshStreamTimeoutsLive(ctx, port, log = () => {}) {
-  if (!ctx || typeof ctx.inject !== 'function') return false
-  try {
-    ctx.inject(['settings'], (child) => {
-      const settings = child && child.settings
-      if (!settings || typeof settings.describe !== 'function' || typeof settings.update !== 'function') return
-      let rows
-      try { rows = settings.describe() } catch { return }
-      const row = Array.isArray(rows) ? rows.find((item) => item && item.ns === 'llm-pi-ai') : undefined
-      const providers = row && row.value && row.value.providers
-      if (!providers || typeof providers !== 'object') return
-      const patch = {}
-      for (const [name, provider] of Object.entries(providers)) {
-        if (!provider || typeof provider !== 'object') continue
-        const base = provider.baseURL
-        if (typeof base !== 'string' || !new RegExp(`^https?://127\\.0\\.0\\.1:${port}/v1/?$`).test(base)) continue
-        const value = Number(provider.streamIdleTimeoutMs)
-        if (!Number.isFinite(value) || value < STREAM_TIMEOUT_MIN_MS) {
-          patch[name] = { streamIdleTimeoutMs: STREAM_TIMEOUT_MIN_MS }
+    ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+      const result = next()
+      try {
+        if (gatewayRoute(request && request.baseURL, ports)) {
+          result.set('X-Xcapi-Managed-Retry', 'dsh')
         }
-      }
-      if (!Object.keys(patch).length) return
-      Promise.resolve(settings.update('llm-pi-ai', { providers: patch }))
-        .then(() => log(`stream timeout live: ${Object.keys(patch).join(', ')}`))
-        .catch((e) => log(`stream timeout live: ${e && e.message ? e.message : e}`))
+      } catch { /* not a gateway URL */ }
+      return result
     })
     return true
   } catch (e) {
-    log(`stream timeout live: ${e && e.message ? e.message : e}`)
+    log(`retry marker: ${e && e.message ? e.message : e}`)
     return false
   }
+}
+
+// Settings namespaces are entry ids, not plugin names. configEditor supplies the
+// owning package, including standalone provider rows; never guess from a shape
+// shared by unrelated plugins. Both services are read through their public API.
+const settingsQueues = new WeakMap()
+const settingsJobs = new WeakMap()
+function updateGatewaySettingsLive(ctx, key, ports, edit, log, defer = false) {
+  if (!ctx || typeof ctx.inject !== 'function') return false
+  let jobs = settingsJobs.get(ctx)
+  if (!jobs) settingsJobs.set(ctx, jobs = new Map())
+  const enqueue = (job) => {
+    if (job.suspended) return
+    // Keep the live service objects, not the injection child context: the
+    // child is torn down whenever Settings reloads, while this timer keeps
+    // running; reading child.settings later throws "inactive context".
+    const settings = job.settings
+    const editor = job.editor
+    if (!settings || typeof settings.describe !== 'function' || typeof settings.update !== 'function') return
+    const previous = settingsQueues.get(settings) || Promise.resolve()
+    const current = previous.catch(() => {}).then(async () => {
+      const rows = settings.describe()
+      const entries = typeof editor?.entries === 'function' ? editor.entries() : []
+      if (typeof editor?.entries !== 'function' && !job.warned) {
+        job.warned = true
+        log(`${key} live: configEditor.entries unavailable; only the legacy llm-pi-ai namespace is identifiable; custom ids and provider rows skipped`)
+      }
+      const owners = new Map(entries.map(entry => [entry.options?.id, entry.options?.name]))
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const owner = owners.get(row?.ns)
+        // Legacy fallback is deliberately limited to the known adapter id. A
+        // settings-only API cannot identify arbitrary ids or flat provider rows.
+        const adapter = owner === '@deepseek-ai/dsh-llm-pi-ai' || (!entries.length && row?.ns === 'llm-pi-ai')
+        const standalone = owner === '@deepseek-ai/dsh-llm-pi-ai/provider'
+        if ((!adapter && !standalone) || !row?.value || typeof row.value !== 'object') continue
+        const profiles = adapter ? row.value.providers : { route: row.value }
+        if (!profiles || typeof profiles !== 'object' || Array.isArray(profiles)) continue
+        const patch = {}
+        for (const [name, provider] of Object.entries(profiles)) {
+          if (!gatewayRoute(provider?.baseURL, job.ports)) continue
+          const change = job.edit(provider)
+          if (change) Object.defineProperty(patch, name, { value: change, enumerable: true })
+        }
+        if (!Object.keys(patch).length) continue
+        // A concurrent user edit rejects instead of overwriting the newer policy.
+        await settings.update(row.ns, standalone ? patch.route : { providers: patch }, row.revision)
+        log(`${key} live: ${row.ns} ${Object.keys(patch).join(', ')}`)
+      }
+    }).catch(e => {
+      const text = e && e.message ? e.message : String(e)
+      // A live update scheduled from an HMR-loaded plugin inherits the loader's
+      // transaction; nesting another transaction is refused. Retrying every
+      // health tick cannot succeed in this process, so wait for the next load.
+      if (/HMR transactions cannot be nested/.test(text)) {
+        if (!job.suspended) {
+          job.suspended = true
+          log(`${key} live: paused for this plugin load (${text})`)
+        }
+        return
+      }
+      log(`${key} live: ${text}`)
+    })
+    settingsQueues.set(settings, current)
+  }
+  let job = jobs.get(key)
+  if (job) {
+    job.ports = ports
+    job.edit = edit
+    if (job.child && !defer) enqueue(job)
+    return true
+  }
+  job = { ports, edit, child: null, settings: null, editor: null, flush: null, suspended: false }
+  jobs.set(key, job)
+  try {
+    ctx.inject(['settings'], child => {
+      job.child = child
+      job.settings = child.settings
+      job.editor = typeof child.get === 'function' ? child.get('configEditor') : child.configEditor
+      job.flush = () => enqueue(job)
+      if (!defer) enqueue(job)
+      child.effect?.(() => () => {
+        if (job.child === child) {
+          job.child = null
+          job.settings = null
+          job.editor = null
+          job.flush = null
+        }
+      })
+    })
+    return true
+  } catch (e) {
+    jobs.delete(key)
+    log(`${key} live: ${e && e.message ? e.message : e}`)
+    return false
+  }
+}
+
+// Request-driven flush: the request path runs outside the loader's HMR
+// transaction, so a Settings update scheduled here cannot nest it. Deferring
+// until the first model request also leaves a freshly loaded plugin idle.
+export function triggerLiveSettings(ctx) {
+  const jobs = ctx && settingsJobs.get(ctx)
+  if (!jobs) return false
+  let triggered = false
+  for (const job of jobs.values()) {
+    if (typeof job.flush !== 'function') continue
+    job.flush()
+    triggered = true
+  }
+  return triggered
+}
+
+function gatewayRoute(value, ports) {
+  if (typeof value !== 'string') return false
+  try {
+    const base = new URL(value)
+    return base.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(base.hostname) &&
+      !base.username && !base.password && !base.search && !base.hash &&
+      /^\/(?:v1)?\/?$/.test(base.pathname) && ports.has(Number(base.port) || 80)
+  } catch { return false }
+}
+
+// Cap retries after the initial request, preserving a user's smaller count,
+// transient-code selection and backoff. The stream idle timeout bounds one idle
+// read; it is not an elapsed-time deadline across attempts or a whole session.
+export function coordinateDshRetriesLive(ctx, ports, maxRetries = 2, log = () => {}, defer = false) {
+  if (!(ports instanceof Set) || !Number.isSafeInteger(maxRetries) || maxRetries < 0) return false
+  return updateGatewaySettingsLive(ctx, 'retry policy', ports, provider => {
+    const policy = provider.retryPolicy
+    const count = policy?.maxRetries ?? 5
+    if ((!policy || policy.mode === 'normal') && Number.isSafeInteger(count) && count >= 0 && count <= maxRetries) return null
+    return { retryPolicy: { ...(policy || {}), mode: 'normal', maxRetries } }
+  }, log, defer)
+}
+
+// The supported Settings API persists live fields with revision protection;
+// plugin startup does not scan or directly rewrite user-owned DSH profiles.
+export function raiseDshStreamTimeoutsLive(ctx, port, log = () => {}, defer = false) {
+  return updateGatewaySettingsLive(ctx, `stream timeout ${port}`, new Set([port]), provider => {
+    const value = Number(provider.streamIdleTimeoutMs)
+    return !Number.isFinite(value) || value < STREAM_TIMEOUT_MIN_MS ? { streamIdleTimeoutMs: STREAM_TIMEOUT_MIN_MS } : null
+  }, log, defer)
 }
 
 // Start the Magpie-side bridge if needed and keep its watcher alive. The
@@ -494,32 +766,21 @@ async function setupMagpieBridge(cfg, mainPort, log, active) {
   const magpiePort = Number(endpoint.port) || (endpoint.protocol === 'https:' ? 443 : 80)
 
   const existingCfg = readJson(path.join(dest, 'gateway_config.json')) || {}
-  let port = Number(cfg.magpiePort) || Number(existingCfg.listen_port) || 0
+  const statePath = path.join(dest, 'bridge_state.json')
+  const previousState = fs.existsSync(statePath) ? readJson(statePath) : {}
+  if (!previousState) { log('magpie bridge state: cannot read existing bridge state'); return null }
+  let port = Number(cfg.magpiePort) || Number(previousState.bridge_port) || Number(existingCfg.listen_port) || 0
   while (!Number.isInteger(port) || port <= 0 || port > 65535 || port === magpiePort || port === mainPort) {
     port = await freePort()
     if (!active()) return null
   }
-  const statePath = path.join(dest, 'bridge_state.json')
   try {
-    const previousState = fs.existsSync(statePath) ? readJson(statePath) : {}
-    if (!previousState) throw new Error('cannot read existing bridge state')
-    ensureBridgeFiles(dest, port, upstream)
     const asPort = (value) => {
       const n = Number(value)
       return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 0
     }
-    const knownMagpiePorts = [...new Set([
-      ...(Array.isArray(previousState.known_magpie_ports) ? previousState.known_magpie_ports : []),
-      previousState.magpie_port,
-      magpiePort
-    ].map(asPort).filter(Boolean))].slice(-10)
-    const knownBridgePorts = [...new Set([
-      ...(Array.isArray(previousState.known_bridge_ports) ? previousState.known_bridge_ports : []),
-      previousState.bridge_port,
-      existingCfg.listen_port,
-      port
-    ].map(asPort).filter(Boolean))].slice(-10)
-    writeJson(statePath, {
+    const plannedState = previous => ({
+      ...previous,
       auto_start: cfg.autoStart !== false,
       fixed_upstream: Boolean(cfg.magpieUpstream),
       bridge_port: port,
@@ -529,60 +790,71 @@ async function setupMagpieBridge(cfg, mainPort, log, active) {
       main_port: Number(mainPort) || 0,
       main_config: path.join(cfg.dest || path.join(LOCAL, 'xcapi-gateway'), 'gateway_config.json'),
       upstream,
-      known_magpie_ports: knownMagpiePorts,
-      known_bridge_ports: knownBridgePorts
+      known_magpie_ports: [...new Set([
+        ...(Array.isArray(previous.known_magpie_ports) ? previous.known_magpie_ports : []),
+        previous.magpie_port, magpiePort
+      ].map(asPort).filter(Boolean))].slice(-10),
+      known_bridge_ports: [...new Set([
+        ...(Array.isArray(previous.known_bridge_ports) ? previous.known_bridge_ports : []),
+        previous.bridge_port, existingCfg.listen_port, port
+      ].map(asPort).filter(Boolean))].slice(-10)
     })
+    const codeChanged = changedCodeFiles(dest, BRIDGE_FILES).length > 0
+    const stateChanged = JSON.stringify(plannedState(previousState)) !== JSON.stringify(previousState)
+    const configMissing = !fs.existsSync(path.join(dest, 'gateway_config.json'))
+    const portChanged = !configMissing && Number(existingCfg.listen_port) !== port
+    const changes = codeChanged || stateChanged || configMissing || portChanged
+    if (changes && installedRuntimePresent(dest)) {
+      if (!await invokeLifecycle(dest, cfg, 'prepare-update', active, log)) return null
+    }
+    if (!active()) return null
+    if (changes) {
+      // A cooperative watcher can write its final ownership/ack during drain.
+      // Merge from that final document, never from the pre-drain snapshot.
+      const stoppedState = fs.existsSync(statePath) ? readJson(statePath) : {}
+      if (!stoppedState) throw new Error('cannot read stopped bridge state')
+      const nextState = plannedState(stoppedState)
+      ensureBridgeFiles(dest, port, upstream)
+      // The watcher cannot recover a collision if lifecycle start first reads
+      // the old occupied port. After confirmed stop, reconcile only this
+      // managed field while retaining every other current user setting.
+      const configPath = path.join(dest, 'gateway_config.json')
+      const stoppedConfig = readJson(configPath)
+      if (!stoppedConfig) throw new Error('cannot read stopped bridge config')
+      if (Number(stoppedConfig.listen_port) !== port) writeJson(configPath, { ...stoppedConfig, listen_port: port })
+      if (JSON.stringify(nextState) !== JSON.stringify(stoppedState)) writeJson(statePath, nextState)
+    }
   } catch (e) {
     log(`magpie bridge state: ${e && e.message ? e.message : e}`)
     return null
   }
 
   // The watcher owns collision recovery and starts the supervisor, even on a cold boot.
+  // 校验 watcher_pid 真实存活与桥接端口健康，避免异常退出后残留的 stale PID 导致桥接永久假死。
   const watcher = path.join(dest, 'config_watch.py')
-  if (cfg.autoStart !== false && fs.existsSync(watcher)) {
+  const currentState = readJson(statePath) || {}
+  const watcherAlive = currentState.watcher_status === 'running' && pidAlive(currentState.watcher_pid)
+  const bridgeUp = Boolean(await health(port, magpiePort))
+  if (cfg.autoStart !== false && active() && fs.existsSync(watcher)) {
     try {
-      const exe = findPythonw(cfg.pythonPath)
-      const child = spawn(exe, [
-        watcher,
-        '--state', statePath,
-        '--log', path.join(dest, 'config_watch.log')
-      ], { detached: true, stdio: 'ignore', windowsHide: true, cwd: dest })
-      child.on('error', (e) => log(`config watcher spawn ${exe}: ${e.message}`))
-      child.unref()
+      if (!bridgeUp) {
+        if (!await invokeLifecycle(dest, cfg, 'start', active, log) || !active()) return dest
+      }
+      if (!watcherAlive) {
+        const exe = findPythonw(cfg.pythonPath)
+        const child = spawn(exe, [
+          watcher,
+          '--state', statePath,
+          '--log', path.join(dest, 'config_watch.log')
+        ], { detached: true, stdio: 'ignore', windowsHide: true, cwd: dest })
+        child.on('error', (e) => log(`config watcher spawn ${exe}: ${e.message}`))
+        child.unref()
+      }
     } catch (e) {
       log(`config watcher spawn: ${e && e.message ? e.message : e}`)
     }
   }
   return dest
-}
-
-function wireMagpie(port, log) {
-  const dir = path.join(HOME, '.cache', 'magpie', 'models')
-  let changed = 0
-  let entries = []
-  try { entries = fs.readdirSync(dir) } catch { return 0 }
-  const target = `http://127.0.0.1:${port}/v1`
-  for (const name of entries) {
-    if (!name.endsWith('.json')) continue
-    const file = path.join(dir, name)
-    try {
-      const text = fs.readFileSync(file, 'utf8')
-      const doc = JSON.parse(text.replace(/^\uFEFF/, ''))
-      if (!doc || typeof doc.base !== 'string' || !/^https?:\/\/api\.xingchiapi\.com(?:\/|$)/i.test(doc.base)) continue
-      doc.base = target
-      if (doc.sides && typeof doc.sides === 'object') {
-        const sides = {}
-        for (const [k, v] of Object.entries(doc.sides)) sides[k === 'https://api.xingchiapi.com/v1' ? target : k] = v
-        doc.sides = sides
-      }
-      saveClientText(file, text, (text.startsWith('\uFEFF') ? '\uFEFF' : '') + JSON.stringify(doc, null, 2))
-      changed++
-    } catch (e) {
-      log(`magpie ${name}: ${e.message}`)
-    }
-  }
-  if (changed) log(`magpie: ${changed} registry file(s) -> ${target}`)
-  return changed
 }
 
 export function apply(ctx, config = {}) {
@@ -592,6 +864,7 @@ export function apply(ctx, config = {}) {
   const wireClients = cfg.wireClients !== false
   const fixToolArgs = cfg.fixToolArgs !== false
   const fixStreamTimeout = cfg.fixStreamTimeout !== false
+  const liveSettingsOnRequest = cfg.liveSettingsOnRequest !== false
   const logFile = path.join(dest, 'plugin.log')
 
   const log = (msg) => {
@@ -603,12 +876,19 @@ export function apply(ctx, config = {}) {
 
   let routeTimer = null
   let disposed = false
+  const retryManagedPorts = new Set()
   const active = () => !disposed
   const boot = async () => {
     let bridgePort = 0
+    let bridgeDest = null
     try {
       const mainPath = path.join(dest, 'gateway_config.json')
       const port = Number(cfg.port) || Number(readJson(mainPath)?.listen_port) || 3455
+      const needsInstall = changedCodeFiles(dest, FILES).length > 0 || !fs.existsSync(mainPath)
+      if (needsInstall && installedRuntimePresent(dest)) {
+        if (!await invokeLifecycle(dest, cfg, 'prepare-update', active, log)) return
+      }
+      if (disposed) return
       const copied = ensureFiles(dest, port)
       if (copied.length) log(`installed ${copied.join(', ')} -> ${dest}`)
       const main = readJson(mainPath)
@@ -617,48 +897,69 @@ export function apply(ctx, config = {}) {
       let up = await health(port, upstreamPort)
       if (disposed) return
       if (!up && autoStart) {
-        const exe = findPythonw(cfg.pythonPath)
-        const child = spawn(exe, [path.join(dest, 'run.py')], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-          env: { ...process.env, XCAPI_GATEWAY_CONFIG: mainPath },
-          cwd: dest
-        })
-        child.on('error', (e) => log(`spawn ${exe}: ${e.message}`))
-        child.unref()
-        for (let i = 0; i < 24 && !up && !disposed; i++) {
-          await sleep(250)
-          up = await health(port, upstreamPort)
-        }
+        if (!await invokeLifecycle(dest, cfg, 'start', active, log) || disposed) return
+        up = await health(port, upstreamPort)
+        if (disposed) return
         log(up ? `gateway started on ${port}` : `gateway did not answer on ${port}`)
       }
       if (disposed) return
-      if (fixStreamTimeout && up) {
-        raiseDshStreamTimeouts(port, log)
-        raiseDshStreamTimeoutsLive(ctx, port, log)
-      }
+      // This runs after the cold-start loop as well as for an already-running
+      // gateway. Older healthy gateways remain usable without retry takeover.
+      if (managedRetries(up)) retryManagedPorts.add(port)
+      coordinateDshRetriesLive(ctx, retryManagedPorts, 2, log, liveSettingsOnRequest)
+      if (fixStreamTimeout && up) raiseDshStreamTimeoutsLive(ctx, port, log, liveSettingsOnRequest)
       if (wireClients) {
         if (up) {
           wireCodex(port, log)
-          wireMagpie(port, log)
         }
-        const bridgeDest = await setupMagpieBridge(cfg, port, log, active)
-        if (bridgeDest && !disposed) {
-          const refresh = async () => {
-            try {
-              const live = await refreshBridgeRoutes(bridgeDest, port, log, active)
-              if (live && live !== bridgePort && fixStreamTimeout && !disposed) {
-                raiseDshStreamTimeouts(live, log)
-                raiseDshStreamTimeoutsLive(ctx, live, log)
-              }
-              bridgePort = live
-            } catch (e) { log(`bridge refresh: ${e.message}`) }
-          }
-          await refresh()
-          if (!disposed) routeTimer = setInterval(refresh, 5000)
-        }
+        bridgeDest = await setupMagpieBridge(cfg, port, log, active)
       }
+
+      // Revalidate both listeners, revoke stale ports before any asynchronous
+      // probe, and serialize refreshes. Only Python writes mutable route files.
+      let refreshing = false
+      let timeoutPorts = new Set(up ? [port] : [])
+      const refresh = async () => {
+        if (disposed || refreshing) return
+        refreshing = true
+        try {
+          const currentMain = readJson(mainPath)
+          const mainPort = Number(currentMain?.listen_port)
+          const candidateBridgePort = bridgeDest ? Number(readJson(path.join(bridgeDest, 'bridge_state.json'))?.bridge_port) : 0
+          // Keep the last verified unchanged listener marked while probing it;
+          // a routine health request must not reopen duplicate retry ownership.
+          for (const known of retryManagedPorts) {
+            if (known !== mainPort && known !== candidateBridgePort) retryManagedPorts.delete(known)
+          }
+          const mainUpstream = Number(currentMain?.up_port) || 443
+          const current = mainPort > 0 && mainPort <= 65535 ? await health(mainPort, mainUpstream) : null
+          if (disposed) return
+          const nextPorts = new Set()
+          const healthyPorts = new Set()
+          if (current && JSON.stringify(currentMain) === JSON.stringify(readJson(mainPath))) {
+            healthyPorts.add(mainPort)
+            if (managedRetries(current)) nextPorts.add(mainPort)
+          }
+          const bridge = bridgeDest ? await refreshBridgeRoutes(bridgeDest, mainPort, log, active) : null
+          if (disposed) return
+          bridgePort = bridge?.port || 0
+          if (bridgePort) healthyPorts.add(bridgePort)
+          if (managedRetries(bridge)) nextPorts.add(bridgePort)
+          retryManagedPorts.clear()
+          for (const live of nextPorts) retryManagedPorts.add(live)
+          coordinateDshRetriesLive(ctx, retryManagedPorts, 2, log, liveSettingsOnRequest)
+          if (fixStreamTimeout) {
+            for (const live of healthyPorts) if (!timeoutPorts.has(live)) raiseDshStreamTimeoutsLive(ctx, live, log, liveSettingsOnRequest)
+          }
+          timeoutPorts = healthyPorts
+        } catch (e) {
+          retryManagedPorts.clear()
+          log(`route health refresh: ${e.message}`)
+        }
+        finally { refreshing = false }
+      }
+      await refresh()
+      if (!disposed) routeTimer = setInterval(refresh, 5000)
 
       log(`ready port=${port} health=${up ? 'up' : 'down'} bridge=${bridgePort || 'pending/off'} dest=${dest}`)
     } catch (e) {
@@ -680,8 +981,25 @@ export function apply(ctx, config = {}) {
     })
   }
 
+  // Flush live Settings work from a real model request, never from the
+  // loader-owned health timer: the request path is outside HMR transactions.
+  if (typeof ctx.on === 'function') {
+    ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+      setImmediate(() => {
+        try { triggerLiveSettings(ctx) } catch (e) { log(`live settings trigger: ${e && e.message ? e.message : e}`) }
+      })
+      return typeof next === 'function' ? next() : headers
+    })
+  }
+
+  // The local gateway owns retries for Codex/Magpie; DSH's provider retry
+  // policy owns DSH inference failures. Capability-verified routes receive a
+  // request-scoped marker and a bounded policy, preserving stricter user limits.
+  if (typeof ctx.on === 'function') markDshGatewayRequests(ctx, retryManagedPorts, log)
+
   const dispose = () => {
     disposed = true
+    retryManagedPorts.clear()
     clearTimeout(timer)
     if (routeTimer) clearInterval(routeTimer)
   }

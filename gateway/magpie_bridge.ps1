@@ -18,6 +18,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path $Here 'safe_gateway.ps1')
 function Say($m) { Write-Host $m }
 function Ok($m) { Write-Host "   [ok]   $m" -ForegroundColor Green }
 function Skip($m) { Write-Host "   [skip] $m" -ForegroundColor DarkGray }
@@ -77,14 +78,6 @@ if (-not $python -or -not (Test-Path $python)) {
 }
 if (-not $pythonw) { $pythonw = $python }
 
-if (-not $DryRun) {
-  New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-  foreach ($f in @("gateway.py", "run.py", "manage.ps1", "config_watch.py", "magpie_discover.py")) {
-    $src = Join-Path $Here $f
-    if (Test-Path $src) { Copy-Item $src (Join-Path $Dest $f) -Force }
-  }
-}
-
 $fixedUpstream = [bool]$Upstream
 if (-not $Upstream) {
   $discovery = Get-Discovery $python
@@ -124,19 +117,28 @@ if ($DryRun) {
   return
 }
 
+$prepared = Invoke-GatewayLifecycle $Dest 'prepare-update'
+Show-GatewayLifecycle $prepared
+if (-not $prepared.success) { Warn 'bridge update pending; active files and client configuration were left intact'; exit 2 }
+New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+foreach ($f in @('gateway.py', 'run.py', 'lifecycle.py', 'safe_gateway.ps1', 'manage.ps1', 'config_watch.py', 'magpie_discover.py')) {
+  $src = Join-Path $Here $f
+  if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $Dest $f) -Force }
+}
+
 $cfgPath = Join-Path $Dest "gateway_config.json"
 $cfg = Get-Content (Join-Path $Here "gateway_config.json") -Raw | ConvertFrom-Json
 if (Test-Path $cfgPath) {
   try {
     $existingCfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
     foreach ($prop in $existingCfg.PSObject.Properties) { $cfg | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value -Force }
-  } catch { }
+  } catch { throw "Existing gateway configuration could not be read; refusing to overwrite it: $cfgPath" }
 }
 $cfg.listen_port = $Port
 $cfg.up_scheme = $u.Scheme
 $cfg.up_host = $u.Host
 $cfg.up_port = if ($u.IsDefaultPort) { if ($u.Scheme -eq "https") { 443 } else { 80 } } else { $u.Port }
-Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 10)
+Write-Utf8 $cfgPath ($cfg | ConvertTo-Json -Depth 100)
 
 $mainPort = 0
 $mainCfgPath = Join-Path $MainDest "gateway_config.json"
@@ -157,7 +159,7 @@ if (Test-Path $statePath) {
 }
 if (-not ($knownMagpiePorts -contains $magpiePort)) { $knownMagpiePorts += $magpiePort }
 if (-not ($knownBridgePorts -contains $Port)) { $knownBridgePorts += $Port }
-$state = [ordered]@{
+$nextState = [ordered]@{
   fixed_upstream = $fixedUpstream
   bridge_port = $Port
   magpie_port = $magpiePort
@@ -169,7 +171,12 @@ $state = [ordered]@{
   known_magpie_ports = @($knownMagpiePorts)
   known_bridge_ports = @($knownBridgePorts)
 }
-Write-Utf8 $statePath ($state | ConvertTo-Json -Depth 6)
+$state = [ordered]@{}
+if ($oldState) {
+  foreach ($prop in $oldState.PSObject.Properties) { $state[$prop.Name] = $prop.Value }
+}
+foreach ($key in $nextState.Keys) { $state[$key] = $nextState[$key] }
+Write-Utf8 $statePath ($state | ConvertTo-Json -Depth 100)
 Ok "magpie bridge config: 127.0.0.1:$Port -> $Upstream"
 
 $startup = [Environment]::GetFolderPath("Startup")
@@ -184,22 +191,9 @@ $watchLine = 'CreateObject("WScript.Shell").Run """' + $pythonw + '"" ""' + $wat
 Set-Content -Path $watchVbs -Value $watchLine -Encoding ASCII
 Ok "startup -> $watchVbs"
 
-$alive = $false
-try {
-  $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2 -UseBasicParsing
-  if ($r.Content -match '"ok"\s*:\s*true') { $alive = $true }
-} catch { $alive = $false }
-if (-not $alive) {
-  Start-Process -FilePath $pythonw -ArgumentList "`"$Dest\run.py`"" -WindowStyle Hidden
-  for ($i = 0; $i -lt 20; $i++) {
-    Start-Sleep -Milliseconds 250
-    try {
-      $r = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2 -UseBasicParsing
-      if ($r.StatusCode -eq 200 -and $r.Content -match '"ok"\s*:\s*true') { $alive = $true; break }
-    } catch { }
-  }
-}
-if ($alive) { Ok "magpie bridge up on http://127.0.0.1:$Port" } else { Warn "magpie bridge did not answer /healthz; see $Dest\gateway.log" }
+$started = Invoke-GatewayLifecycle $Dest 'start'
+Show-GatewayLifecycle $started
+if (-not $started.success) { Warn "bridge activation pending; see $Dest\gateway.log"; exit 2 }
 
 # Apply the rewrite immediately; the watcher repeats it and adapts when
 # Magpie changes its own port later.

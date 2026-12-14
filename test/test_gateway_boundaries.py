@@ -65,12 +65,14 @@ class Boundaries(unittest.TestCase):
             cls.addClassCleanup(srv.shutdown)
         cls.addClassCleanup(cls.stub.release.set)
 
-    def send(self, sequence, expected, calls):
+    def send(self, sequence, expected, calls, extra_headers=None):
         self.stub.calls = 0
         self.stub.sequence = sequence
         conn = http.client.HTTPConnection('127.0.0.1', self.proxy.server_port, timeout=5)
         try:
-            conn.request('POST', '/v1/responses', b'{"model":"offline"}')
+            headers = {'Content-Type': 'application/json'}
+            headers.update(extra_headers or {})
+            conn.request('POST', '/v1/responses', b'{"model":"offline"}', headers)
             resp = conn.getresponse()
             data = resp.read()
             self.assertEqual((resp.status, self.stub.calls), (expected, calls), data[:500])
@@ -87,6 +89,12 @@ class Boundaries(unittest.TestCase):
             with self.subTest(step=step):
                 data, _ = self.send([step, OK], 429, 1)
                 self.assertEqual(json.loads(data)['error']['code'], 'insufficient_quota')
+
+    def test_dsh_managed_retry_is_not_multiplied_by_gateway(self):
+        data, response = self.send([(503, JSON, b'{"error":"busy"}'), OK], 503, 1,
+                                   {'X-Xcapi-Managed-Retry': 'dsh'})
+        self.assertEqual(data, b'{"error":"busy"}')
+        self.assertIsNone(response.getheader('X-Xcapi-Retried'))
 
     def test_permanent_and_unknown(self):
         for code, status in [('invalid_api_key', 401), ('permission_denied', 403), ('invalid_request_error', 400), ('unknown-private-value', 502)]:
@@ -111,8 +119,7 @@ class Boundaries(unittest.TestCase):
         for step, code in [((200, JSON, b'{"broken":'), 'invalid_upstream_json'),
                            ((200, JSON, b'{}', 'short'), 'upstream_disconnect'),
                            ((200, JSON, b''), 'upstream_disconnect'),
-                           ((200, SSE, HEARTBEAT), 'upstream_disconnect'),
-                           ((200, SSE, HEARTBEAT * 32), 'sse_prebuffer_limit')]:
+                           ((200, SSE, HEARTBEAT), 'upstream_disconnect')]:
             with self.subTest(code=code):
                 self.assertEqual(self.send([step, OK], 200, 2)[0], OK[2])
                 data, _ = self.send([step], 502, 3)
@@ -132,8 +139,65 @@ class Boundaries(unittest.TestCase):
                 return self.read(1)
         self.assertEqual(gw._read_sse_prefix(Bytes(HEARTBEAT + FAILED))[1], 'insufficient_quota')
         self.assertEqual(gw._sse_verdict(FAILED[:-1]), 'wait')
+        self.assertEqual(gw._sse_verdict(b'event: response.created\ndata: {"type":"response.created"}\n\n'), 'wait')
         self.assertEqual(gw._read_json_prefix(Bytes(OK[2])), (OK[2], 'content'))
         self.assertEqual(gw._read_sse_prefix(Bytes(HEARTBEAT + FAILED), len(HEARTBEAT))[1], 'sse_prebuffer_limit')
+
+    def test_sse_prebuffer_cap_without_real_content_retries(self):
+        body = HEARTBEAT * 32
+        self.assertEqual(self.send([(200, SSE, body), OK], 200, 2)[0], OK[2])
+        data, _ = self.send([(200, SSE, body)], 502, 3)
+        self.assertEqual(json.loads(data)['error']['code'], 'sse_prebuffer_limit')
+
+    def test_incomplete_large_sse_event_at_cap_forwards_intact(self):
+        self.stub.calls = 0
+        body = b'data: {"type":"response.output_text.delta","delta":"' + b'a' * 2000 + b'"}\n\n'
+        self.stub.sequence = [(200, SSE, body)]
+        conn = http.client.HTTPConnection('127.0.0.1', self.proxy.server_port, timeout=5)
+        try:
+            conn.request('POST', '/v1/responses', b'{"model":"offline"}')
+            resp = conn.getresponse()
+            self.assertEqual((resp.status, resp.read(), self.stub.calls), (200, body, 1))
+        finally:
+            conn.close()
+
+    def test_fragmented_chat_tool_arguments(self):
+        cleaner = gw._ArgCleaner(['session_id', 'sessionId'])
+        first = (b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
+                 b'"id":"call_1","function":{"name":"session_query","arguments":"{\\"sess"}}]}}]}\n\n')
+        second = (b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
+                  b'"function":{"arguments":"ion_id\\":\\"\\",\\"query\\":\\"x\\"}"}}]}}]}\n\n')
+        finish = b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+        self.assertEqual(cleaner.feed(first), b'')
+        self.assertEqual(cleaner.feed(second), b'')
+        output = cleaner.feed(finish)
+        events = [json.loads(line[6:]) for line in output.splitlines() if line.startswith(b'data: {')]
+        arguments = [choice['delta']['tool_calls'][0]['function']['arguments']
+                     for event in events for choice in event.get('choices', [])
+                     if choice.get('delta', {}).get('tool_calls')]
+        self.assertEqual(arguments, ['', '{"query":"x"}'])
+
+    def test_large_prefetched_response_event_is_cleaned_once(self):
+        arguments = json.dumps({'session_id': '', 'query': 'x' * 2000}, separators=(',', ':'))
+        event = ('event: response.output_item.done\ndata: ' + json.dumps({
+            'type': 'response.output_item.done', 'item': {
+                'type': 'function_call', 'name': 'session_query', 'arguments': arguments,
+                'padding': 'y' * 2000}}, separators=(',', ':')) + '\n\n').encode()
+        self.assertGreater(len(event), self.cfg['stream_prebuffer_bytes'])
+        self.stub.calls = 0
+        self.stub.sequence = [(200, SSE, event)]
+        conn = http.client.HTTPConnection('127.0.0.1', self.proxy.server_port, timeout=5)
+        try:
+            conn.request('POST', '/v1/responses', b'{"model":"offline"}')
+            resp = conn.getresponse()
+            data = resp.read()
+            self.assertEqual((resp.status, self.stub.calls), (200, 1))
+            cleaned = json.loads(next(line[6:] for line in data.splitlines()
+                                      if line.startswith(b'data: {')))
+            self.assertNotIn('session_id', json.loads(cleaned['item']['arguments']))
+            self.assertEqual(len(cleaned['item']['padding']), 2000)
+        finally:
+            conn.close()
 
     def test_retry_after(self):
         with patch.object(gw.time, 'time', return_value=1700000000):

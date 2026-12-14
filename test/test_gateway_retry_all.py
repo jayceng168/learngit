@@ -55,10 +55,10 @@ class FakeUpstream(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, status, ctype, body):
+    def _send(self, status, ctype, body, declared_delta=0):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(body) + declared_delta))
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
@@ -73,6 +73,10 @@ class FakeUpstream(http.server.BaseHTTPRequestHandler):
         if case == "sse-fail-before":
             body = SSE_CREATED + SSE_FAILED if n == 1 else sse_success()
             return self._send(200, "text/event-stream", body)
+        if case == "sse-created-disconnect":
+            return self._send(200, "text/event-stream",
+                              SSE_CREATED if n == 1 else sse_success("RECOVERED AFTER CREATED"),
+                              1 if n == 1 else 0)
         if case == "sse-fail-after":
             return self._send(200, "text/event-stream",
                               SSE_CREATED + b'event: response.output_text.delta\n'
@@ -168,6 +172,13 @@ def run_cases(up_port, tmp):
         if not (status == 200 and "HELLO FROM RETRY" in text and "response.failed" not in text
                 and counts["sse-fail-before"] == 2 and headers.get("x-xcapi-retried") == "1"):
             failures.append("sse-fail-before")
+
+        status, headers, text = request(port, "sse-created-disconnect")
+        print("sse-created-disconnect", status, headers.get("x-xcapi-retried"),
+              "count", counts["sse-created-disconnect"])
+        if not (status == 200 and "RECOVERED AFTER CREATED" in text
+                and counts["sse-created-disconnect"] == 2 and headers.get("x-xcapi-retried") == "1"):
+            failures.append("sse-created-disconnect")
 
         status, headers, text = request(port, "sse-fail-after")
         print("sse-fail-after", status, headers.get("x-xcapi-retried"), "count", counts["sse-fail-after"])

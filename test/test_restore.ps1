@@ -64,10 +64,19 @@ assert watch.repair(sys.argv[2], [('http://127.0.0.1:3202', 'http://127.0.0.1:32
   Save-ClientText $tampered $initial $next
   Put "$tampered.bak-gw" 'unverified backup'
   Save-ClientText $repaired $initial $next
+  $receiptBeforeDrift = [IO.File]::ReadAllText("$repaired.bak-gw.sha256")
   Put $repaired ($next + '# user')
-  & python -B -c $py $source $repaired
-  Check ($LASTEXITCODE -eq 0) 'Python repair of edited client failed'
-  Same "$repaired.bak-gw.sha256" 'modified'
+  $pyDrift = @'
+import sys
+sys.path.insert(0, sys.argv[1])
+import config_watch as watch
+conflicts = []
+assert watch.repair(sys.argv[2], [('http://127.0.0.1:3202', 'http://127.0.0.1:3203')], conflicts=conflicts) == 0
+assert len(conflicts) == 1 and conflicts[0]['reason'] == 'ownership-mismatch', conflicts
+'@
+  & python -B -c $pyDrift $source $repaired
+  Check ($LASTEXITCODE -eq 0) 'Python did not preserve an externally edited client'
+  Same "$repaired.bak-gw.sha256" $receiptBeforeDrift
   $deleted = Join-Path $root '.cache\magpie\models\deleted.json'
   Put "$deleted.bak-gw" 'do not resurrect'
   $unknown = Join-Path $root '.dsh\unrelated.txt'
@@ -80,7 +89,7 @@ assert watch.repair(sys.argv[2], [('http://127.0.0.1:3202', 'http://127.0.0.1:32
   Same $edited 'user change'
   Same $legacy 'legacy changed config'
   Same $tampered ($bom + $next)
-  Same $repaired ($next.Replace('3202','3203') + '# user')
+  Same $repaired ($next + '# user')
   Same $unknown 'keep'
   Same $without 'no receipt'
   Check (-not [IO.File]::Exists($deleted)) 'Deleted file was resurrected'
