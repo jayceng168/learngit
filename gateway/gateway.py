@@ -73,15 +73,18 @@ DEFAULTS = {"enabled": True, "mode": "flatten", "unit_limit": 90, "tail_units": 
             "overflow_mode": "summarize", "summary_window_tokens": 120000,
             "summary_keep_ratio": 0.45, "summary_ratio": 0.06, "summary_max_tokens": 3000,
             "keep_first_turn": True, "inject_note": True,
-            # 上游偶发 5xx / 524 / 连接被重置时自动重试（星匣的 upstream_error 多半是瞬时的）
-            "retry_attempts": 3, "retry_budget_ms": 480000,
+            # 上游偶发 5xx / 503 鉴权过载 / 524 / 连接被重置时自动无感重试：
+            # retry_attempts=6 表示 1 次首发 + 最多重试 5 次。
+            "retry_attempts": 6, "retry_budget_ms": 480000,
             "retry_backoff_ms": 1500, "retry_max_wait_ms": 30000,
             "retry_status": [429, 500, 502, 503, 504, 520, 521, 522, 523, 524],
             # 星匣有时 HTTP 200 后才在 SSE 里发 response.failed（upstream_error /
             # Service temporarily unavailable）。在客户端看到任何正文前缓冲开头，
-            # 识别到这种失败就整请求重发；超过缓冲上限仍无正文则按失败处理。
+            # 识别到这种失败就整请求重发；流中途出现的瞬时上游错误则规范化为
+            # DSH 可自动重试的 TRANSPORT 语义，避免任务意外终止。
             "stream_retry_on_sse": True, "stream_prebuffer_ms": 360000,
             "stream_prebuffer_bytes": 1048576, "stream_retry_on_json": True,
+            "stream_normalize_errors": True,
             "stream_idle_timeout_ms": 1800000,
             # 通用：上游地址、伪装 UA、监听端口、chat/completions 折叠
             "up_host": UP_HOST, "up_port": UP_PORT, "up_scheme": "https",
@@ -1811,6 +1814,7 @@ _PERMANENT = {
 }
 _RATE = {"rate_limit_exceeded", "rate_limit_error", "rate_limited", "too_many_requests"}
 _TRANSIENT = {"upstream_error", "server_error", "internal_server_error", "overloaded_error",
+              "overloaded", "api_key_auth_overloaded", "upstream_stream_read_error",
               "service_unavailable", "upstream_unavailable", "timeout", "request_timeout",
               "upstream_timeout", "upstream_disconnect", "invalid_upstream_json",
               "sse_prebuffer_limit", "upstream_connection_error"}
@@ -1840,10 +1844,59 @@ def _error_code(obj, failed=False):
     for code in codes:
         if code in _TRANSIENT:
             return code
-    if any(key in message for key in ("temporarily unavailable", "service unavailable",
-                                      "upstream_error", "upstream service", "connection lost", "timed out")):
+    if any(key in message for key in ("temporarily unavailable", "service unavailable", "overloaded",
+                                      "upstream_error", "upstream service", "upstream request failed",
+                                      "unable to forward upstream", "stream was interrupted",
+                                      "http/2 stream failed", "upstream sse stream failed",
+                                      "connection lost", "timed out")):
         return "upstream_error"
     return "upstream_rejected"
+
+
+def _normalize_sse_transient_error(obj):
+    """将 SSE 流中途出现的瞬时上游错误规范化为 DSH 可自动重试的 TRANSPORT 语义。
+
+    仅处理 _TRANSIENT 类瞬时故障（如 upstream_error: Upstream request failed /
+    server_error / overloaded / api_key_auth_overloaded），严禁改写永久错误
+    （额度不足、鉴权失败、参数错误等），避免无限空转重试。
+    """
+    if not isinstance(obj, dict):
+        return False
+    ev_type = str(obj.get("type") or "").lower()
+    response = obj.get("response") if isinstance(obj.get("response"), dict) else None
+    is_err_envelope = (
+        ev_type in ("response.failed", "error")
+        or obj.get("status") == "failed"
+        or bool(obj.get("error"))
+        or bool(response and (response.get("error") or response.get("status") == "failed"))
+    )
+    if not is_err_envelope:
+        return False
+    code = _error_code(obj, failed=True)
+    if code not in _TRANSIENT:
+        return False
+
+    targets = []
+    if response and isinstance(response.get("error"), dict):
+        targets.append(response["error"])
+    if isinstance(obj.get("error"), dict):
+        targets.append(obj["error"])
+
+    changed = False
+    for err_dict in targets:
+        orig_msg = str(err_dict.get("message") or "").strip()
+        if "upstream sse stream failed" in orig_msg.lower():
+            continue
+        detail = orig_msg or str(err_dict.get("code") or code)
+        err_dict["message"] = "upstream SSE stream failed (%s)" % detail
+        changed = True
+    if not targets and ev_type == "error":
+        orig_msg = str(obj.get("message") or "").strip()
+        if "upstream sse stream failed" not in orig_msg.lower():
+            detail = orig_msg or str(obj.get("code") or code)
+            obj["message"] = "upstream SSE stream failed (%s)" % detail
+            changed = True
+    return changed
 
 
 def _failure_response(code, retry_after=None, status=None):
@@ -1926,7 +1979,7 @@ def _sse_verdict(buf):
     return "wait"
 
 
-def _read_prefix(r, max_bytes, max_seconds, sse):
+def _read_prefix(r, max_bytes, max_seconds, sse, failed=False):
     """Bound pre-output inspection by elapsed time and bytes, across short reads."""
     read = getattr(r, "read1", None) or r.read
     sock = getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None)
@@ -1958,7 +2011,7 @@ def _read_prefix(r, max_bytes, max_seconds, sse):
                     obj = json.loads(buf)
                 except (ValueError, RecursionError):
                     return b"", "invalid_upstream_json"
-                return bytes(buf), _error_code(obj) or "content"
+                return bytes(buf), _error_code(obj, failed=failed) or "content"
             previous = len(buf)
             buf.extend(chunk)
             if sse:
@@ -2006,8 +2059,8 @@ def _read_sse_prefix(r, max_bytes=1048576, max_seconds=360.0):
     return _read_prefix(r, max_bytes, max_seconds, True)
 
 
-def _read_json_prefix(r, max_bytes=1048576, max_seconds=360.0):
-    return _read_prefix(r, max_bytes, max_seconds, False)
+def _read_json_prefix(r, max_bytes=1048576, max_seconds=360.0, failed=False):
+    return _read_prefix(r, max_bytes, max_seconds, False, failed=failed)
 
 
 # ------------------------------------------------- 工具参数清洗（模型兼容层）
@@ -2112,12 +2165,14 @@ def _clean_args_in(obj, keys):
 class _ArgCleaner:
     """Clean complete SSE events and reassemble fragmented Chat tool arguments."""
 
-    __slots__ = ("keys", "buf", "hits", "chat_pending", "chat_bytes", "bypass", "raw_event")
+    __slots__ = ("keys", "normalize_errors", "buf", "hits", "err_hits", "chat_pending", "chat_bytes", "bypass", "raw_event")
 
-    def __init__(self, keys):
-        self.keys = tuple(keys)
+    def __init__(self, keys, normalize_errors=False):
+        self.keys = tuple(keys or ())
+        self.normalize_errors = bool(normalize_errors)
         self.buf = b""
         self.hits = 0
+        self.err_hits = 0
         self.chat_pending = None
         self.chat_bytes = 0
         self.bypass = False
@@ -2226,7 +2281,11 @@ class _ArgCleaner:
                 return b""
             return raw
 
-        calls = self._chat_calls(obj)
+        if self.normalize_errors and _normalize_sse_transient_error(obj):
+            self.err_hits += 1
+            return self._flush_chat() + self._replace_data(block, index, obj) + delimiter
+
+        calls = self._chat_calls(obj) if self.keys else []
         if self.chat_pending is not None or calls:
             if self.chat_pending is None:
                 self.chat_pending = []
@@ -2239,7 +2298,7 @@ class _ArgCleaner:
                 return self._flush_chat()
             return b""
 
-        if _clean_args_in(obj, self.keys):
+        if self.keys and _clean_args_in(obj, self.keys):
             self.hits += 1
             return self._replace_data(block, index, obj) + delimiter
         return raw
@@ -2345,12 +2404,16 @@ class H(http.server.BaseHTTPRequestHandler):
                               "port": self.server.server_port,
                                "up_port": int(_hc.get("up_port") or UP_PORT),
                                "pid": os.getpid(), "code_sha256": CODE_SHA256,
-                               "capabilities": ["drain-v1", "managed-retry-v1", "sticky-fold-v1"],
+                               "capabilities": ["drain-v1", "managed-retry-v1",
+                                                "preoutput-retry-v1", "stream-retry-bridge-v1",
+                                                "sticky-fold-v1"],
                                **self.server.request_state(),
-                              # 版本标记：确认运行的是带工具参数清洗和高水位惰性冻结的那份代码
+                              # 版本标记：确认运行的是带工具参数清洗、无感重试与高水位惰性冻结的版本
                               "clean_tool_args": bool(_hc.get("clean_tool_args", True)),
                               "clean_tool_arg_keys": _hc.get("clean_tool_arg_keys")
                               or _CLEAN_KEYS_DEFAULT,
+                              "retry_attempts": int(_hc.get("retry_attempts") or 6),
+                              "stream_normalize_errors": bool(_hc.get("stream_normalize_errors", True)),
                               "sticky_fold": bool(_hc.get("sticky_fold", True)),
                               "fold_target": str(_hc.get("fold_target") or "auto")}).encode()
             self.send_response(200)
@@ -2432,16 +2495,20 @@ class H(http.server.BaseHTTPRequestHandler):
         log("--> %s %s%s" % (self.command, self.path,
                              ("  [%s]" % trim_info) if trim_info else ""))
 
-        # 上游偶发失败（星匣 upstream_error / CF 524 / 连接被重置）时自动重试：
+        # 上游偶发失败（星匣 503 鉴权过载 / upstream_error / CF 524 / 连接被重置）时自动无感重试：
         # 此时还没向客户端写任何字节，重试对 DSH 完全透明。
-        tries = max(1, int(cfg.get("retry_attempts") or 3))
+        tries = max(1, int(cfg.get("retry_attempts") or 6))
         base_ms = max(0, int(cfg["retry_backoff_ms"]))
         max_ms = max(0, int(cfg["retry_max_wait_ms"]))
         retry_status = set(map(int, cfg["retry_status"]))
-        dsh_managed = str(self.headers.get("X-Xcapi-Managed-Retry") or "").lower() == "dsh"
+        _managed_mode = str(self.headers.get("X-Xcapi-Managed-Retry") or "").strip().lower()
+        dsh_managed = _managed_mode == "dsh"
+        dsh_stream_managed = _managed_mode == "dsh-stream"
         if dsh_managed:
-            # DSH's provider retry policy owns this request series. A single
-            # gateway attempt prevents retry_attempts × llm-retry.maxRetries.
+            # 兼容旧协议：仅在明确声明 dsh 时把所有重试交回 DSH，避免叠乘。
+            # 新协议 dsh-stream 下，正文前瞬时失败由网关无感重试最多 5 次，
+            # 全部耗尽时才附带 Retry-After/Exhausted 标记交回 DSH，防止二次叠乘；
+            # 流中途失败则由网关规范化为 TRANSPORT 交 DSH 重跑当前步（最多 5 次）。
             tries = 1
         max_bytes = max(1, int(cfg["stream_prebuffer_bytes"]))
         max_secs = max(0.0, float(cfg["stream_prebuffer_ms"]) / 1000.0)
@@ -2509,12 +2576,15 @@ class H(http.server.BaseHTTPRequestHandler):
                     verdict = "upstream_error"
                     if "json" in ctype or status == 429:
                         prefix, verdict = _read_json_prefix(
-                            r, max_bytes, min(10.0, max_secs, remaining_budget))
+                            r, max_bytes, min(10.0, max_secs, remaining_budget), failed=(status >= 400))
                     if verdict not in _PERMANENT and verdict not in _RATE:
                         if attempt == tries and verdict in ("content", "passthrough", "upstream_error", "upstream_rejected"):
                             deadline_guard.finish()
                             break
-                        verdict = "rate_limit_exceeded" if status == 429 else "upstream_error"
+                        if status == 429:
+                            verdict = "rate_limit_exceeded"
+                        elif verdict not in _TRANSIENT:
+                            verdict = "upstream_error"
                 elif status == 200 and "text/event-stream" in ctype and cfg.get("stream_retry_on_sse", True):
                     prefix, verdict = _read_sse_prefix(r, max_bytes, min(max_secs, remaining_budget))
                 elif status == 200 and "json" in ctype and cfg.get("stream_retry_on_json", True):
@@ -2549,9 +2619,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 ctype = "application/json"
                 break
             wait = _retry_wait(ra, attempt, base_ms, max_ms)
+            # 星匣 API_KEY_AUTH_OVERLOADED 首次多为毫秒~1秒级尖峰，首退避不超过 0.8s 实现无感秒恢
+            if verdict == "api_key_auth_overloaded" and attempt == 1 and not ra:
+                wait = min(wait, 0.8)
             wait = min(wait, max(0.0, budget_deadline - time.monotonic()))
             log("!! upstream %s %s before output -> retry %d/%d in %.2fs"
-                % (status, verdict, attempt, tries, wait))
+                % (status, verdict, attempt, max(1, tries - 1), wait))
             retried += 1
             time.sleep(wait)
 
@@ -2563,18 +2636,19 @@ class H(http.server.BaseHTTPRequestHandler):
             sock.settimeout(max(1.0, float(cfg.get("stream_idle_timeout_ms") or 1800000) / 1000.0))
         except (AttributeError, OSError, TypeError, ValueError):
             pass
-        # 工具参数清洗：只处理 200 的 SSE / JSON 响应体，失败响应原样透传。
+        # 工具参数清洗 + SSE 流中途瞬时错误规范化：只处理 200 的 SSE / JSON 响应体。
         _clean_keys = cfg.get("clean_tool_arg_keys")
         if not isinstance(_clean_keys, list) or not _clean_keys:
             _clean_keys = _CLEAN_KEYS_DEFAULT
         _ct = ctype if isinstance(ctype, str) else ""
         _clean_on = bool(cfg.get("clean_tool_args", True)) and r.status == 200
+        _norm_err_on = bool(cfg.get("stream_normalize_errors", True)) and r.status == 200
         cleaner = None
         json_body = None
-        if _clean_on and "event-stream" in _ct:
-            cleaner = _ArgCleaner(_clean_keys)
+        if (_clean_on or _norm_err_on) and "event-stream" in _ct:
+            cleaner = _ArgCleaner(_clean_keys if _clean_on else (), normalize_errors=_norm_err_on)
             # 预缓冲（stream_retry_on_sse）可能已经把整段 SSE 读进 prefix，
-            # 那部分也要过一遍清洗器，否则快响应会绕过清洗。
+            # 那部分也要过一遍处理器，否则快响应会绕过清洗与错误规范化。
             if prefix:
                 prefix = cleaner.feed(prefix)
         elif _clean_on and "json" in _ct:
@@ -2584,12 +2658,31 @@ class H(http.server.BaseHTTPRequestHandler):
                 json_body = _clean_json_body(prefix, _clean_keys)
                 prefix = b""
         self.send_response(r.status, r.reason)
+        _has_retry_after = False
+        _existing_ra = None
         for k, v in r.getheaders():
             if k.lower() in DROP or k.lower() == "content-length":
                 continue
+            if k.lower() == "retry-after":
+                _has_retry_after = True
+                _existing_ra = v
+                # 若 dsh-stream 已耗尽全部网关重试，且上游 Retry-After 小于 15s，将在下方统一补足 15s 防 DSH 叠乘
+                if dsh_stream_managed and retried > 0 and r.status >= 400 and (r.status in retry_status or r.status in (502, 503, 504)):
+                    try:
+                        if float(v) < 15.0:
+                            _has_retry_after = False
+                            continue
+                    except (ValueError, TypeError):
+                        pass
             self.send_header(k, v)
         if retried:
             self.send_header("X-Xcapi-Retried", str(retried))
+        if dsh_stream_managed and retried > 0 and r.status >= 400 and (r.status in retry_status or r.status in (502, 503, 504)):
+            # 网关已耗尽正文前全部重试（最多 5 次）：声明已耗尽并附带 Retry-After: 15（> DSH 默认 maxDelayMs 10s），
+            # 使 DSH dsh-llm-retry 优雅停止，彻底防止 6×6 叠乘重试风暴。
+            self.send_header("X-Xcapi-Retries-Exhausted", str(retried))
+            if not _has_retry_after:
+                self.send_header("Retry-After", "15")
         if trim_info:
             self.send_header("X-Xcapi-Proxy-Trim", trim_info.encode("ascii", "replace").decode())
         self.send_header("Transfer-Encoding", "chunked")
@@ -2632,6 +2725,9 @@ class H(http.server.BaseHTTPRequestHandler):
                     if cleaner.hits:
                         log("CLEAN tool args (sse) model=%s events=%d"
                             % (_model, cleaner.hits))
+                    if cleaner.err_hits:
+                        log("SSE-ERR-NORMALIZE model=%s events=%d -> TRANSPORT-retryable"
+                            % (_model, cleaner.err_hits))
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except Exception as e:

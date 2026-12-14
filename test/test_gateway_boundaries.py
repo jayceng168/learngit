@@ -209,6 +209,78 @@ class Boundaries(unittest.TestCase):
             self.send([(503, 'text/plain', b'busy', value), OK], 200, 2)
             self.assertEqual(compute.call_args.args[0], value)
 
+    def test_auth_overloaded_503_seamless_retry_and_exhaustion_cap(self):
+        """星匣 503 API_KEY_AUTH_OVERLOADED 在 dsh-stream 下由网关无感重试最多 5 次；耗尽防 DSH 叠乘。"""
+        overloaded = (503, JSON, b'{"code":"API_KEY_AUTH_OVERLOADED","message":"API key authentication is temporarily unavailable"}')
+        cfg6 = dict(self.cfg, retry_attempts=6, retry_backoff_ms=0, retry_max_wait_ms=10)
+        with patch.object(gw, 'conf', return_value=cfg6):
+            # 1) 前 2 次 503 鉴权过载，第 3 次成功 -> 客户端完全无感直收 200 OK
+            data, resp = self.send([overloaded, overloaded, OK], 200, 3,
+                                   {'X-Xcapi-Managed-Retry': 'dsh-stream'})
+            self.assertEqual(data, OK[2])
+            self.assertEqual(resp.getheader('X-Xcapi-Retried'), '2')
+            self.assertIsNone(resp.getheader('X-Xcapi-Retries-Exhausted'))
+
+            # 2) 连续 6 次全部 503（1 首发 + 5 重试）耗尽 -> 返回 503 且带 Exhausted=5 与 Retry-After=15 防止 DSH 叠乘
+            data2, resp2 = self.send([overloaded], 503, 6,
+                                     {'X-Xcapi-Managed-Retry': 'dsh-stream'})
+            self.assertEqual(resp2.getheader('X-Xcapi-Retried'), '5')
+            self.assertEqual(resp2.getheader('X-Xcapi-Retries-Exhausted'), '5')
+            self.assertEqual(resp2.getheader('Retry-After'), '15')
+            self.assertEqual(json.loads(data2)['error']['code'], 'api_key_auth_overloaded')
+
+            # 3) 正文前 200 SSE response.failed (upstream_error) 在 dsh-stream 下同样由网关无感重试最多 5 次
+            pre_fail = (200, SSE, b'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed","error":{"code":"upstream_error","message":"Upstream request failed"}}}\n\n')
+            ok_sse = (200, SSE, b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n')
+            data3, resp3 = self.send([pre_fail, pre_fail, ok_sse], 200, 3,
+                                     {'X-Xcapi-Managed-Retry': 'dsh-stream'})
+            self.assertIn(b'"delta":"ok"', data3)
+            self.assertEqual(resp3.getheader('X-Xcapi-Retried'), '2')
+            _, resp4 = self.send([pre_fail], 502, 6, {'X-Xcapi-Managed-Retry': 'dsh-stream'})
+            self.assertEqual(resp4.getheader('X-Xcapi-Retried'), '5')
+            self.assertEqual(resp4.getheader('X-Xcapi-Retries-Exhausted'), '5')
+            self.assertEqual(resp4.getheader('Retry-After'), '15')
+
+    def test_midstream_transient_sse_error_normalized_for_dsh_auto_retry(self):
+        """流中途出现 upstream_error: Upstream request failed 规范化为 DSH TRANSPORT 可重试语义；永久错误绝不改写。"""
+        delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+        mid_fail = (b'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed",'
+                    b'"error":{"code":"upstream_error","message":"Upstream request failed"}}}\n\n')
+        perm_fail = (b'event: response.failed\ndata: {"type":"response.failed","response":{"status":"failed",'
+                     b'"error":{"code":"insufficient_quota","message":"quota exceeded"}}}\n\n')
+
+        # 1) 端到端 HTTP SSE 代理：先吐正文 delta，中途断流发 upstream_error -> 规范化包含 upstream SSE stream failed
+        data, resp = self.send([(200, SSE, delta + mid_fail)], 200, 1,
+                               {'X-Xcapi-Managed-Retry': 'dsh-stream'})
+        self.assertIn(b'upstream SSE stream failed (Upstream request failed)', data)
+        self.assertIn(b'"delta":"hello"', data)
+
+        # 2) 永久错误（额度用尽）绝不改写为可重试流错误
+        data_perm, _ = self.send([(200, SSE, delta + perm_fail)], 200, 1,
+                                 {'X-Xcapi-Managed-Retry': 'dsh-stream'})
+        self.assertNotIn(b'upstream SSE stream failed', data_perm)
+        self.assertIn(b'insufficient_quota', data_perm)
+
+        # 3) TCP 拆包边界 + Chat Completions 工具流暂存期中途报错同样能精准规范化
+        cleaner = gw._ArgCleaner(('session_id',), normalize_errors=True)
+        half = len(mid_fail) // 2
+        out = cleaner.feed(delta) + cleaner.feed(mid_fail[:half]) + cleaner.feed(mid_fail[half:]) + cleaner.feed(b'', final=True)
+        self.assertIn(b'upstream SSE stream failed (Upstream request failed)', out)
+        self.assertEqual(cleaner.err_hits, 1)
+
+        chat_cleaner = gw._ArgCleaner(('session_id',), normalize_errors=True)
+        c1 = b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{\\"a\\":"}}]}}]}\n\n'
+        c_err = b'data: {"error":{"type":"upstream_error","message":"Upstream request failed"}}\n\n'
+        chat_out = chat_cleaner.feed(c1) + chat_cleaner.feed(c_err) + chat_cleaner.feed(b'', final=True)
+        self.assertIn(b'upstream SSE stream failed (Upstream request failed)', chat_out)
+        self.assertEqual(chat_cleaner.err_hits, 1)
+
+        # 4) 顶层 event: error 格式同样规范化并精确匹配 DSH classifyPiAiError 正则
+        top_err = b'event: error\ndata: {"type":"error","code":"upstream_error","message":"Upstream request failed"}\n\n'
+        data_top, _ = self.send([(200, SSE, delta + top_err)], 200, 1,
+                                {'X-Xcapi-Managed-Retry': 'dsh-stream'})
+        self.assertRegex(data_top.decode('utf-8'), r'(?i)upstream.?sse.?stream.?failed')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

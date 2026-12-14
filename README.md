@@ -178,9 +178,9 @@ http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
 
 ## 上游瞬时错误重试
 
-下面的瞬时故障可在输出前重试（`retry_attempts` 默认共 3 次，含首次）。`Retry-After` 支持秒数和 HTTP 日期，缺失或无效时用指数退避，等待时间不超过 `retry_max_wait_ms`。
+下面的瞬时故障可在输出前由网关静默无感重试（`retry_attempts` 默认 `6`，即 1 次首发 + 最多重试 5 次；DSH 插件以 `dsh-stream` 协议协同，耗尽时附带 `X-Xcapi-Retries-Exhausted` 与 `Retry-After: 15` 避免二次叠乘）：
 
-- HTTP 临时限流 `429` 和 `retry_status` 中配置的服务端错误
+- HTTP 临时限流 `429`、星匣鉴权过载 `503 API_KEY_AUTH_OVERLOADED`（首次 0.8s 快恢）及 `retry_status` 中配置的服务端错误
 - 连接重置、读超时、TLS 握手超时
 - **HTTP 200 的 SSE 开头**出现 `response.failed` 等事件，且错误属于临时故障（如 `upstream_error`）
 - **HTTP 200 的 JSON** 是 `{"error":{"type":"upstream_error"...}}`
@@ -188,13 +188,14 @@ http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
 已识别的额度不足、鉴权失败、权限不足等错误不会重复请求。例如，输出前的 `insufficient_quota` 返回 HTTP 429 和该错误码，而不是笼统的 502。网关生成的错误不会复制上游诊断原文。
 
 SSE 和 JSON 预读超时、断流、限额内 JSON 无效或 SSE 达到字节上限仍无正文，均按临时故障处理。超过上限的大 JSON 不做完整校验，按原字节转发。
-SSE 开头会缓冲到第一次出现正文事件（`response.output_text.delta`、`response.function_call_arguments.delta` 等）为止；
-一旦出现正文立即转发。之后才发生的失败不会重试，避免重复输出或重复执行工具调用。
+SSE 开头会缓冲到第一次出现正文事件（`response.output_text.delta`、`response.function_call_arguments.delta` 等）为止；一旦出现正文立即转发。**正文开始输出后若中途再遇到瞬时上游失败**（如 `upstream_error: Upstream request failed`），网关在 `stream_normalize_errors: true` 下将其规范化为 DSH 原生可识别的 `TRANSPORT` 瞬时流错误，由 DSH 自动丢弃半截流并重跑当前步（最多重试 5 次），不再意外终止任务；永久错误绝不改写。
 
 | 键 | 默认 | 作用 |
 |---|---|---|
+| `retry_attempts` | `6` | 输出前总尝试次数（1 次首发 + 最多重试 5 次） |
 | `stream_retry_on_sse` | `true` | 是否对 HTTP 200 SSE 开头的 `response.failed` 重试 |
 | `stream_retry_on_json` | `true` | 是否对 HTTP 200 JSON 的错误对象重试 |
+| `stream_normalize_errors` | `true` | 是否将流中途瞬时上游失败规范化为 DSH 可自动重试的 `TRANSPORT` 语义 |
 | `stream_prebuffer_ms` | `360000` | 每次 HTTP 200 SSE / JSON 响应的预读等待上限（毫秒） |
 | `stream_prebuffer_bytes` | `1048576` | SSE / JSON 预读上限；JSON 最多额外读 1 字节以区分刚好读完和超限 |
 

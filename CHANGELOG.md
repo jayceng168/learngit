@@ -3,6 +3,21 @@
 本项目的所有重要变更都记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.3.4] - 2026-12-14
+
+### Added
+
+- **星匣鉴权过载（`503 API_KEY_AUTH_OVERLOADED`）及正文前瞬时故障无感重试（最多 5 次）**：
+  - 默认 `retry_attempts` 提升至 `6`（1 次首发 + 最多重试 5 次）；`/healthz` 新增声明 `preoutput-retry-v1` 与 `stream-retry-bridge-v1`。
+  - 插件对新版网关发送 `X-Xcapi-Managed-Retry: dsh-stream` 协同标记：正文前瞬时 503/5xx/429 及开场 `upstream_error` 由网关静默重试消化（`API_KEY_AUTH_OVERLOADED` 首次 0.8s 快退避），DSH 界面无感；若 5 次耗尽仍失败，网关附加 `X-Xcapi-Retries-Exhausted` 与 `Retry-After: 15` 防止 DSH 二次叠乘。
+- **SSE 流中途瞬时上游错误自动恢复（最多 5 次）**：
+  - 新增 `stream_normalize_errors`（默认 `true`），在 SSE 中继流中逐事件识别中途出现的瞬时上游失败（如 `upstream_error: Upstream request failed`、`server_error`、`overloaded` 等，严格豁免额度不足/401/403/400 等永久错误），规范化为 `upstream SSE stream failed (...)`，精准触发 DSH `TRANSPORT` 自动重跑当前步（`maxRetries: 5`），不再无故终止任务。
+
+### Fixed
+
+- 修复 `_read_json_prefix` 处理 HTTP 503/5xx 顶层无 `"error"` 包装 JSON（如 `{"code":"API_KEY_AUTH_OVERLOADED"}`）时未透传 `failed=True` 导致跳过错误码精准识别的缺陷。
+- 修复 Chat Completions 工具流分片暂存期中途遭遇上游错误事件时未先 flush 再规范化的问题。
+
 ## [1.3.3] - 2026-12-14
 
 ### Added
@@ -183,7 +198,8 @@ DSH 兼容性修复：把两类高频中断在插件层消化掉。
   所以不存在"一个进程内插件同时改三条线"的形态。
 - DSH 插件以 `link:` 方式安装，仓库目录不能移动或删除，否则插件加载失败。
 
-[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.3.3...HEAD
+[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.3.4...HEAD
+[1.3.4]: https://github.com/jayceng168/learngit/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/jayceng168/learngit/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/jayceng168/learngit/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/jayceng168/learngit/releases/tag/v1.3.1

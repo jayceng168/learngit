@@ -31,7 +31,7 @@
   "cache_retention": "",
   "keep_first_turn": true,
   "inject_note": true,
-  "retry_attempts": 3,
+  "retry_attempts": 6,
   "retry_backoff_ms": 1500,
   "retry_max_wait_ms": 30000,
   "retry_status": [
@@ -48,6 +48,7 @@
   ],
   "stream_retry_on_sse": true,
   "stream_retry_on_json": true,
+  "stream_normalize_errors": true,
   "stream_prebuffer_ms": 120000,
   "stream_prebuffer_bytes": 4194304,
   "clean_tool_args": true,

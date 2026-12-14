@@ -222,6 +222,13 @@ function managedRetries(info) {
   return Array.isArray(info?.capabilities) && info.capabilities.includes('managed-retry-v1')
 }
 
+function managedRetryMode(info) {
+  if (!Array.isArray(info?.capabilities)) return null
+  if (info.capabilities.includes('preoutput-retry-v1')) return 'dsh-stream'
+  if (info.capabilities.includes('managed-retry-v1')) return 'dsh'
+  return null
+}
+
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -580,18 +587,19 @@ export function raiseStreamTimeoutIn(file, port, log = () => {}) {
   return changed
 }
 
-// Retry ownership is split by boundary: the gateway retries pre-output
-// failures for ordinary clients; DSH owns model-request recovery for its own
-// calls. This marker lets the gateway avoid multiplying DSH's five retries by
-// its own retry_attempts while preserving DSH retries after a streamed failure.
+// Retry ownership is split by boundary:
+// - 新版网关声明 preoutput-retry-v1 时注入 `dsh-stream`：正文前 503/5xx/开场失败由网关静默无感重试最多 5 次
+//   （耗尽后附带 Retry-After/Exhausted 防止 DSH 叠乘），流中途故障则规范化为 TRANSPORT 交 DSH 重跑当前步（最多 5 次）。
+// - 旧版仅声明 managed-retry-v1 的网关保留 `dsh` 标记与 maxRetries=2，完全向后兼容。
 export function markDshGatewayRequests(ctx, ports = new Set(), log = () => {}) {
   if (!ctx || typeof ctx.on !== 'function') return false
   try {
     ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
       const result = next()
       try {
-        if (gatewayRoute(request && request.baseURL, ports)) {
-          result.set('X-Xcapi-Managed-Retry', 'dsh')
+        const mode = gatewayRouteMode(request && request.baseURL, ports)
+        if (mode) {
+          result.set('X-Xcapi-Managed-Retry', mode)
         }
       } catch { /* not a gateway URL */ }
       return result
@@ -713,26 +721,37 @@ export function triggerLiveSettings(ctx) {
   return triggered
 }
 
-function gatewayRoute(value, ports) {
-  if (typeof value !== 'string') return false
+function gatewayRouteMode(value, ports) {
+  if (typeof value !== 'string' || !ports) return null
   try {
     const base = new URL(value)
-    return base.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(base.hostname) &&
+    if (!(base.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(base.hostname) &&
       !base.username && !base.password && !base.search && !base.hash &&
-      /^\/(?:v1)?\/?$/.test(base.pathname) && ports.has(Number(base.port) || 80)
-  } catch { return false }
+      /^\/(?:v1)?\/?$/.test(base.pathname))) return null
+    const port = Number(base.port) || 80
+    if (ports instanceof Map) return ports.get(port) || null
+    if (ports instanceof Set) return ports.has(port) ? 'dsh' : null
+    return null
+  } catch { return null }
+}
+
+function gatewayRoute(value, ports) {
+  return Boolean(gatewayRouteMode(value, ports))
 }
 
 // Cap retries after the initial request, preserving a user's smaller count,
-// transient-code selection and backoff. The stream idle timeout bounds one idle
-// read; it is not an elapsed-time deadline across attempts or a whole session.
+// transient-code selection and backoff. When `ports` is a Map<port, mode>,
+// 'dsh-stream' routes allow up to 5 stream retries while legacy 'dsh' routes
+// stay capped at `maxRetries` (default 2).
 export function coordinateDshRetriesLive(ctx, ports, maxRetries = 2, log = () => {}, defer = false) {
-  if (!(ports instanceof Set) || !Number.isSafeInteger(maxRetries) || maxRetries < 0) return false
+  if ((!(ports instanceof Set) && !(ports instanceof Map)) || !Number.isSafeInteger(maxRetries) || maxRetries < 0) return false
   return updateGatewaySettingsLive(ctx, 'retry policy', ports, provider => {
+    const mode = gatewayRouteMode(provider?.baseURL, ports)
+    const cap = mode === 'dsh-stream' ? Math.max(maxRetries, 5) : maxRetries
     const policy = provider.retryPolicy
     const count = policy?.maxRetries ?? 5
-    if ((!policy || policy.mode === 'normal') && Number.isSafeInteger(count) && count >= 0 && count <= maxRetries) return null
-    return { retryPolicy: { ...(policy || {}), mode: 'normal', maxRetries } }
+    if ((!policy || policy.mode === 'normal') && Number.isSafeInteger(count) && count >= 0 && count <= cap) return null
+    return { retryPolicy: { ...(policy || {}), mode: 'normal', maxRetries: cap } }
   }, log, defer)
 }
 
@@ -876,7 +895,7 @@ export function apply(ctx, config = {}) {
 
   let routeTimer = null
   let disposed = false
-  const retryManagedPorts = new Set()
+  const retryManagedPorts = new Map()
   const active = () => !disposed
   const boot = async () => {
     let bridgePort = 0
@@ -905,7 +924,8 @@ export function apply(ctx, config = {}) {
       if (disposed) return
       // This runs after the cold-start loop as well as for an already-running
       // gateway. Older healthy gateways remain usable without retry takeover.
-      if (managedRetries(up)) retryManagedPorts.add(port)
+      const mainMode = managedRetryMode(up)
+      if (mainMode) retryManagedPorts.set(port, mainMode)
       coordinateDshRetriesLive(ctx, retryManagedPorts, 2, log, liveSettingsOnRequest)
       if (fixStreamTimeout && up) raiseDshStreamTimeoutsLive(ctx, port, log, liveSettingsOnRequest)
       if (wireClients) {
@@ -928,25 +948,27 @@ export function apply(ctx, config = {}) {
           const candidateBridgePort = bridgeDest ? Number(readJson(path.join(bridgeDest, 'bridge_state.json'))?.bridge_port) : 0
           // Keep the last verified unchanged listener marked while probing it;
           // a routine health request must not reopen duplicate retry ownership.
-          for (const known of retryManagedPorts) {
+          for (const known of retryManagedPorts.keys()) {
             if (known !== mainPort && known !== candidateBridgePort) retryManagedPorts.delete(known)
           }
           const mainUpstream = Number(currentMain?.up_port) || 443
           const current = mainPort > 0 && mainPort <= 65535 ? await health(mainPort, mainUpstream) : null
           if (disposed) return
-          const nextPorts = new Set()
+          const nextPorts = new Map()
           const healthyPorts = new Set()
           if (current && JSON.stringify(currentMain) === JSON.stringify(readJson(mainPath))) {
             healthyPorts.add(mainPort)
-            if (managedRetries(current)) nextPorts.add(mainPort)
+            const mMode = managedRetryMode(current)
+            if (mMode) nextPorts.set(mainPort, mMode)
           }
           const bridge = bridgeDest ? await refreshBridgeRoutes(bridgeDest, mainPort, log, active) : null
           if (disposed) return
           bridgePort = bridge?.port || 0
           if (bridgePort) healthyPorts.add(bridgePort)
-          if (managedRetries(bridge)) nextPorts.add(bridgePort)
+          const bMode = managedRetryMode(bridge)
+          if (bMode) nextPorts.set(bridgePort, bMode)
           retryManagedPorts.clear()
-          for (const live of nextPorts) retryManagedPorts.add(live)
+          for (const [live, liveMode] of nextPorts) retryManagedPorts.set(live, liveMode)
           coordinateDshRetriesLive(ctx, retryManagedPorts, 2, log, liveSettingsOnRequest)
           if (fixStreamTimeout) {
             for (const live of healthyPorts) if (!timeoutPorts.has(live)) raiseDshStreamTimeoutsLive(ctx, live, log, liveSettingsOnRequest)

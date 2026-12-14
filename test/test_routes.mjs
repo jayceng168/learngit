@@ -202,6 +202,20 @@ try {
   await refresh(); await flush()
   assert.equal(marked(first.port), 'dsh')
   assert.equal(profiles[first.port].retryPolicy.maxRetries, 2)
+  first.answer.capabilities = ['managed-retry-v1', 'preoutput-retry-v1', 'stream-retry-bridge-v1']
+  profiles[first.port].retryPolicy = { mode: 'always' }
+  await refresh(); await flush()
+  assert.equal(marked(first.port), 'dsh-stream')
+  assert.equal(profiles[first.port].retryPolicy.mode, 'normal')
+  assert.equal(profiles[first.port].retryPolicy.maxRetries, 5)
+  profiles[first.port].retryPolicy = { mode: 'normal', maxRetries: 9 }
+  await refresh(); await flush()
+  assert.equal(profiles[first.port].retryPolicy.maxRetries, 5)
+  first.answer.capabilities = ['managed-retry-v1']
+  profiles[first.port].retryPolicy = { mode: 'normal', maxRetries: 5 }
+  await refresh(); await flush()
+  assert.equal(marked(first.port), 'dsh')
+  assert.equal(profiles[first.port].retryPolicy.maxRetries, 2)
   // Both ports stay open: changing state during the health request must revoke the old route.
   first.onCheck = () => {
     json(configPath, { ...readJson(configPath), listen_port: second.port })
