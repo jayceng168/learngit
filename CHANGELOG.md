@@ -3,7 +3,7 @@
 本项目的所有重要变更都记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.3.3] - 2026-12-14
 
 ### Added
 
@@ -183,7 +183,8 @@ DSH 兼容性修复：把两类高频中断在插件层消化掉。
   所以不存在"一个进程内插件同时改三条线"的形态。
 - DSH 插件以 `link:` 方式安装，仓库目录不能移动或删除，否则插件加载失败。
 
-[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/jayceng168/learngit/compare/v1.3.3...HEAD
+[1.3.3]: https://github.com/jayceng168/learngit/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/jayceng168/learngit/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/jayceng168/learngit/releases/tag/v1.3.1
 [1.0.1]: https://github.com/jayceng168/learngit/releases/tag/v1.0.1

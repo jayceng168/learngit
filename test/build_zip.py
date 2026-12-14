@@ -35,9 +35,22 @@ with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as zf:
         for base, dirs, names in os.walk(os.path.join(ROOT, d)):
             dirs[:] = [x for x in dirs if x != "__pycache__"]
             for name in sorted(names):
-                if name.endswith((".pyc", ".pyo", ".log")):
+                if name.endswith((".pyc", ".pyo", ".log", ".bak-gw", ".bak-gw.sha256", ".tmp")):
                     continue
-                if name in ("cache_stats.json", "summary_cache.json"):
+                if name in (
+                    "cache_stats.json",
+                    "summary_cache.json",
+                    "fold_state.json",
+                    "bridge_state.json",
+                    "control.token",
+                    "supervisor.state.json",
+                    "supervisor.lock",
+                    "stop.request",
+                    "watcher.stop",
+                    "watcher.pid",
+                    "FIRST-UPDATE.md",
+                    "LOCAL-REPAIR-NOTES.md",
+                ):
                     continue
                 full = os.path.join(base, name)
                 rel = os.path.relpath(full, ROOT)
