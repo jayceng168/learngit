@@ -175,6 +175,7 @@ http://127.0.0.1:3455/__gateway/cache_stats?format=html  # 网页
 | `flatten_split_messages` | `true` | 兜底无损拆分开关（仅在超窗回退且未触发摘要/截断时生效） |
 | `cache_key_fill` | `true` | 请求没带 `prompt_cache_key` 时，用 `session_id` 补一个稳定值 |
 | `cache_retention` | `""` | 非空时给请求补 `prompt_cache_retention`（如 `24h`） |
+| `preserve_client_ua` | `false` | 设为 `true` 时原样透传客户端自带的真实 `User-Agent`（适用于官方新版 Codex 经 Magpie 转发），同时去重大小写重复头 |
 
 ## 上游瞬时错误重试
 

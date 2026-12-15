@@ -3,6 +3,27 @@
 本项目的所有重要变更都记录在这里。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [1.3.5] - 2026-12-15
+
+### Added
+
+- **客户端真实 `User-Agent` 原样透传开关（`preserve_client_ua`）**：
+  - 新增 `preserve_client_ua` 配置项（默认 `false` 保持向后兼容，可按需开启）：开启后对携带非空 `User-Agent` 的客户端（例如官方新版交互式 Codex 桌面端经 Magpie 转发）原样透传其真实 `User-Agent`，不再降级覆写为旧版 `codex_cli_rs/0.50.0`，并在 `/healthz` 与启动日志中暴露该状态。
+  - 请求头转发时统一去重大小写变体的 `user-agent` 头，同时将有效 `User-Agent` 透传至超窗摘要请求 `summarize_text`。
+- **HTTP/1.1 `Transfer-Encoding: chunked` 请求体解码支持**：
+  - `_read_body` 新增 RFC 9112 分块请求体读取（兼容 `chunked` + `gzip`/`deflate` 组合），兼容 Go / Magpie 等上游代理的流式转发场景。
+- **专项回归测试**：新增 `test/test_codex_compat.py`（10 项单元与 loopback 端到端测试），覆盖 `preserve_client_ua`、Codex 工具项无损渲染、`reasoning` 同拍防劈开、`chunked + gzip` 转发及 `prompt_cache_key` 缓存统计。
+
+### Fixed
+
+- **官方 Codex `response_item` 折叠与首包兼容修复**：
+  - 修复 `_content_text` 遗漏 `tool_search_output.tools`（及 `result`/`results`）键导致工具搜索结果在折叠后变为`（空输出）`的缺陷，实测 100% 无损保留。
+  - 增强 `_safe_cut_points`：新增 `reasoning` 同拍防劈开保护，绝不把 `reasoning` 与紧随其后的 `function_call` / `custom_tool_call` / `tool_search_call` / `assistant` 拆散。
+  - 扩展 `_sse_verdict` 对 `response.output_item.added` 的识别范围，从仅识别 `function_call` 扩展至全部 `*_call`（含 `custom_tool_call`、`tool_search_call`、`local_shell_call`）。
+- **Codex 会话级与非流式 JSON 缓存统计修复**：
+  - 增强 `_CacheMeter`（新增 `feed_json()` 与 `finish()`），修复非流式 JSON（含多行缩进）及无尾换行 SSE 末行漏记 `usage` 的问题。
+  - `_forward` 记账优先提取请求体 `prompt_cache_key` 作为稳定会话键，使官方 Codex 经 Magpie 转发后的会话命中率可在 `gateway.log` 与 `/__gateway/cache_stats` 准确追踪。
+
 ## [1.3.4] - 2026-12-14
 
 ### Added

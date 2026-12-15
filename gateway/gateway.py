@@ -63,6 +63,21 @@ def ua(c=None):
     c = c or conf()
     return str(c.get("user_agent") or SPOOF_UA)
 
+
+def _resolve_user_agent(headers, c=None):
+    """解析发往上游的 User-Agent。
+
+    当配置 `preserve_client_ua=True` 且客户端请求自带非空 `User-Agent` 时，
+    原样透传客户端真实 `User-Agent`（如官方 Codex 自身的 `codex_cli_rs/0.177.4 ...`）；
+    否则回退到配置的 `user_agent` 以保持完全向后兼容。
+    """
+    c = c or conf()
+    if bool(c.get("preserve_client_ua", False)) and headers is not None:
+        raw_ua = headers.get("User-Agent")
+        if isinstance(raw_ua, str) and raw_ua.strip():
+            return raw_ua.strip()
+    return ua(c)
+
 DROP = {"host", "content-length", "connection", "keep-alive", "proxy-authenticate",
         "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade",
         "content-encoding", "accept-encoding", "x-xcapi-managed-retry"}
@@ -86,9 +101,11 @@ DEFAULTS = {"enabled": True, "mode": "flatten", "unit_limit": 90, "tail_units": 
             "stream_prebuffer_bytes": 1048576, "stream_retry_on_json": True,
             "stream_normalize_errors": True,
             "stream_idle_timeout_ms": 1800000,
-            # 通用：上游地址、伪装 UA、监听端口、chat/completions 折叠
+            # 通用：上游地址、UA 策略、监听端口、chat/completions 折叠
+            # preserve_client_ua=True 时原样透传客户端真实 User-Agent（避免降级覆写新版官方 Codex UA）
             "up_host": UP_HOST, "up_port": UP_PORT, "up_scheme": "https",
-            "user_agent": SPOOF_UA, "listen_host": LISTEN_HOST, "listen_port": LISTEN_PORT,
+            "user_agent": SPOOF_UA, "preserve_client_ua": False,
+            "listen_host": LISTEN_HOST, "listen_port": LISTEN_PORT,
             "chat_enabled": True, "chat_unit_limit": 90,
             # 缓存增强：统计每个请求的真实 usage，并用高水位惰性冻结 + 纯追加不可变块
             # 维持 90%–99% 前缀缓存命中率，同时保证历史对话 100% 无损。
@@ -265,7 +282,7 @@ def _cache_stats_html(snap):
 
 
 class _CacheMeter:
-    """从 SSE 字节流里提取 response.completed.usage；不缓存整段响应。"""
+    """从 SSE 流或非流式 JSON 响应里提取 usage；不缓存整段大响应。"""
 
     def __init__(self):
         self.buf = b""
@@ -282,27 +299,62 @@ class _CacheMeter:
         if len(self.buf) > 2_000_000:
             self.buf = self.buf[-4096:]
 
-    def _line(self, line):
-        line = line.strip()
-        if not line.startswith(b"data:"):
-            return
-        s = line[5:].strip()
-        if not s or s == b"[DONE]":
-            return
-        try:
-            ev = json.loads(s.decode("utf-8", "replace"))
-        except Exception:
-            return
+    def _extract_usage(self, ev):
         if not isinstance(ev, dict):
             return
         if ev.get("type") == "response.completed":
             u = (ev.get("response") or {}).get("usage")
             if isinstance(u, dict):
                 self.usage = u
-        elif isinstance(ev.get("usage"), dict):
+                return
+        if isinstance(ev.get("usage"), dict):
             self.usage = ev["usage"]
+            return
+        resp = ev.get("response")
+        if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
+            self.usage = resp["usage"]
+
+    def _line(self, line):
+        line = line.strip()
+        if not line:
+            return
+        if line.startswith(b"data:"):
+            s = line[5:].strip()
+            if not s or s == b"[DONE]":
+                return
+        elif line.startswith(b"{"):
+            # 兼容非流式 JSON 响应（如 stream=false 或 /v1/responses 整包 JSON）
+            s = line
+        else:
+            return
+        try:
+            ev = json.loads(s.decode("utf-8", "replace"))
+        except Exception:
+            return
+        self._extract_usage(ev)
+
+    def feed_json(self, data):
+        """直接解析完整非流式 JSON 响应体（兼容单行与多行缩进格式）。"""
+        if not data:
+            return
+        try:
+            ev = json.loads(data.decode("utf-8", "replace"))
+        except Exception:
+            return
+        self._extract_usage(ev)
+
+    def finish(self):
+        """冲刷缓冲区末尾未以换行符结束的最后一行或完整非流式 JSON。"""
+        if not self.buf:
+            return
+        rem = self.buf.strip()
+        self.buf = b""
+        if not rem:
+            return
+        self._line(rem)
 
     def values(self):
+        self.finish()
         u = self.usage or {}
         inp = u.get("input_tokens") or u.get("prompt_tokens") or 0
         details = u.get("input_tokens_details") or u.get("prompt_tokens_details") or {}
@@ -527,7 +579,8 @@ def _content_text(item):
             elif isinstance(p, str) and p:
                 parts.append(p)
     if not parts:
-        for k in ("output", "arguments", "input", "action", "command", "summary"):
+        # 兼容 Codex `tool_search_output` 的 `tools` 字段及常见结果键，避免折叠后变空输出
+        for k in ("output", "tools", "result", "results", "arguments", "input", "action", "command", "summary"):
             v = item.get(k)
             if isinstance(v, str) and v:
                 parts.append(v)
@@ -731,7 +784,7 @@ def _sse_text(raw):
     return ""
 
 
-def summarize_text(text, target_tokens, model, auth, deadline=None):
+def summarize_text(text, target_tokens, model, auth, deadline=None, user_agent=None):
     """同步调用上游，把一段文本压成摘要；失败重试一次，仍失败返回 None。"""
     if not auth or not text:
         return None
@@ -745,8 +798,9 @@ def summarize_text(text, target_tokens, model, auth, deadline=None):
         "store": False,
         "max_output_tokens": int(target_tokens * 1.6) + 256,
     }
+    _c0 = conf()
     hdrs = {"Authorization": auth, "Content-Type": "application/json",
-            "User-Agent": SPOOF_UA, "Accept": "text/event-stream"}
+            "User-Agent": user_agent or ua(_c0), "Accept": "text/event-stream"}
     for attempt in (1, 2):
         deadline = deadline or (time.monotonic() + 30.0)
         remaining = deadline - time.monotonic()
@@ -807,7 +861,7 @@ def split_turns(items):
     return turns
 
 
-def summarize_region(old, max_output_chars, budget, c, auth, model):
+def summarize_region(old, max_output_chars, budget, c, auth, model, user_agent=None):
     """超预算时：老轮次压成摘要（带缓存），较新轮次原样保留；失败返回 None。"""
     if budget <= 500 or not auth:
         return None
@@ -857,7 +911,7 @@ def summarize_region(old, max_output_chars, budget, c, auth, model):
 
     def _job(item):
         idx, wtext, w_tok, target, key = item
-        s = summarize_text(wtext, target, model, auth, deadline=deadline)
+        s = summarize_text(wtext, target, model, auth, deadline=deadline, user_agent=user_agent)
         if s:
             _cache_put(key, s)
             log("SUMMARIZE window ~%d tok -> %d chars" % (w_tok, len(s)))
@@ -1007,7 +1061,8 @@ def _safe_cut_points(body_items):
     约束：
       1. 绝不在 `*_output` 条目之前切开（防止孤立 output）；
       2. 绝不在并行工具调用的 `*_call` 与对应 `*_output` 全部闭合前切开；
-      3. 自包含调用（如 web_search_call，无对应 *_output）不会锁死后续切点。
+      3. 绝不劈开 `reasoning` 与紧随其后的同拍输出（`*_call` / `assistant` / 连续 `reasoning`）；
+      4. 自包含调用（如 web_search_call，无对应 *_output）不会锁死后续切点。
     """
     present_outputs = set()
     for it in body_items:
@@ -1021,7 +1076,11 @@ def _safe_cut_points(body_items):
     for i, it in enumerate(body_items):
         t = it.get("type") if isinstance(it, dict) else None
         is_out = isinstance(t, str) and t.endswith("_output")
-        if i > 0 and not pending and not is_out:
+        prev_is_reasoning = (
+            i > 0 and isinstance(body_items[i - 1], dict)
+            and body_items[i - 1].get("type") == "reasoning"
+        )
+        if i > 0 and not pending and not is_out and not (prev_is_reasoning and not is_user_msg(it)):
             cuts.append(i)
         if isinstance(t, str) and t.endswith("_call"):
             cid = it.get("call_id") or it.get("id")
@@ -1322,7 +1381,7 @@ def fold_history_instructions(items, limit, c, session=None, model=None):
     return new_items, history, len(old), kept_turns
 
 
-def flatten_shrink(items, limit, c, auth=None, model=None):
+def flatten_shrink(items, limit, c, auth=None, model=None, user_agent=None):
     """无损路径：旧轮次折叠成 1 条 user 消息，最近 tail_units 保持结构化。
 
     返回 (新 items, 折叠条目数, 结构化保留轮数) 或 None（无法安全折叠）。
@@ -1363,7 +1422,8 @@ def flatten_shrink(items, limit, c, auth=None, model=None):
         eff_budget = max(600, budget)
         text2 = None
         if str(c.get("overflow_mode", "summarize")).lower() == "summarize":
-            text2 = summarize_region(old, moc, eff_budget, c, auth, model or "gpt-6.1-sol")
+            text2 = summarize_region(old, moc, eff_budget, c, auth, model or "gpt-6.1-sol",
+                                     user_agent=user_agent)
         if text2:
             log("OVERFLOW summarized: ~%d tok -> ~%d tok (budget %d)"
                 % (estimate_tokens(text), estimate_tokens(text2), eff_budget))
@@ -1625,7 +1685,7 @@ def _apply_cache_fields(obj, c, session):
     return changed
 
 
-def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None, deadline=None, fold_session=None):
+def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None, deadline=None, fold_session=None, user_agent=None):
     """返回 (新 body, 说明字符串或 None)。任何异常都原样放行。"""
     c = conf()
     if deadline is not None:
@@ -1722,12 +1782,12 @@ def rewrite_body(body, path, budget_scale=1.0, auth=None, session=None, deadline
 
     # ---- 预算超限或冻结不可用时的兜底无损/摘要路径
     if mode == "flatten":
-        got = flatten_shrink(items, limit, c, auth=auth, model=obj.get("model"))
+        got = flatten_shrink(items, limit, c, auth=auth, model=obj.get("model"), user_agent=user_agent)
         if not got:
             # 尾部太大装不下时，缩小结构化尾部再折一次（仍然是无损的，只是折得更多）
             c2 = dict(c)
             c2["tail_units"] = max(4, int(c.get("tail_units", 40)) // 4)
-            got = flatten_shrink(items, limit, c2, auth=auth, model=obj.get("model"))
+            got = flatten_shrink(items, limit, c2, auth=auth, model=obj.get("model"), user_agent=user_agent)
             if got:
                 log("FLATTEN-RETRY with tail_units=%d" % c2["tail_units"])
         if got:
@@ -1961,7 +2021,7 @@ def _sse_verdict(buf):
             if ev_type in _SSE_CONTENT_TYPES or ev_type.endswith(".delta"):
                 return "content"
             if ev_type == "response.output_item.added" and isinstance(obj.get("item"), dict) and (
-                    obj["item"].get("type") == "function_call" or obj["item"].get("content")):
+                    str(obj["item"].get("type") or "").endswith("_call") or obj["item"].get("content")):
                 return "content"
             choices = obj.get("choices")
             if isinstance(choices, list):
@@ -2372,9 +2432,45 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self):
         self.fwd()
 
+    def _read_chunked_body(self, max_bytes=64 * 1024 * 1024):
+        """按 RFC 9112 读取 Transfer-Encoding: chunked 请求体（兼容 Go/Magpie 流式转发）。"""
+        buf = bytearray()
+        while True:
+            line = self.rfile.readline(65536)
+            if not line:
+                break
+            size_part = line.split(b";", 1)[0].strip()
+            if not size_part:
+                continue
+            chunk_len = int(size_part, 16)
+            if chunk_len < 0:
+                raise ValueError("negative chunk size")
+            if chunk_len == 0:
+                # 消耗可选 trailer 头直至空行
+                while True:
+                    trailer = self.rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            if len(buf) + chunk_len > max_bytes:
+                raise ValueError("chunked request body exceeds limit")
+            chunk = self.rfile.read(chunk_len)
+            if len(chunk) < chunk_len:
+                raise ValueError("truncated chunked request body")
+            buf.extend(chunk)
+            crlf = self.rfile.readline(65536)
+            if crlf not in (b"\r\n", b"\n", b""):
+                raise ValueError("invalid chunk terminator")
+        return bytes(buf)
+
     def _read_body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n) if n else b""
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            raw = self._read_chunked_body()
+        else:
+            cl = (self.headers.get("Content-Length") or "").strip()
+            n = int(cl) if cl else 0
+            raw = self.rfile.read(n) if n > 0 else b""
         enc = (self.headers.get("Content-Encoding") or "").lower().strip()
         if not raw or enc not in ("gzip", "deflate"):
             return raw
@@ -2415,7 +2511,8 @@ class H(http.server.BaseHTTPRequestHandler):
                               "retry_attempts": int(_hc.get("retry_attempts") or 6),
                               "stream_normalize_errors": bool(_hc.get("stream_normalize_errors", True)),
                               "sticky_fold": bool(_hc.get("sticky_fold", True)),
-                              "fold_target": str(_hc.get("fold_target") or "auto")}).encode()
+                              "fold_target": str(_hc.get("fold_target") or "auto"),
+                              "preserve_client_ua": bool(_hc.get("preserve_client_ua", False))}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(msg)))
@@ -2469,6 +2566,7 @@ class H(http.server.BaseHTTPRequestHandler):
 
         _hdr_sess = (self.headers.get("session_id") or self.headers.get("x-session-id") or "")
         _sess = _hdr_sess or self.headers.get("x-client-request-id") or ""
+        _req_ua = _resolve_user_agent(self.headers, cfg)
         orig_body = body
         trim_info = None
         if body and self.command in ("POST", "PUT"):
@@ -2476,19 +2574,28 @@ class H(http.server.BaseHTTPRequestHandler):
                 body, trim_info = rewrite_body(body, self.path,
                                                auth=self.headers.get("Authorization"),
                                                session=_sess, deadline=budget_deadline,
-                                               fold_session=_hdr_sess)
+                                               fold_session=_hdr_sess,
+                                               user_agent=_req_ua)
             except Exception as e:  # 绝不因为裁剪逻辑挂掉请求
                 log("!! rewrite err %r" % (e,))
         _model = "?"
+        _body_pck = ""
         try:
             _mo = json.loads(body.decode("utf-8")) if body else {}
-            _model = str(_mo.get("model") or "?")
+            if isinstance(_mo, dict):
+                _model = str(_mo.get("model") or "?")
+                _pck = _mo.get("prompt_cache_key")
+                if isinstance(_pck, str) and _pck.strip():
+                    _body_pck = _pck.strip()
         except Exception:
             pass
+        # 优先使用稳定会话键（HTTP session 头或 Codex 的 prompt_cache_key），避免缓存统计退化为空或随机请求 ID
+        _stats_sess = _hdr_sess or _body_pck or _sess
 
         _c0 = conf()
-        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in DROP}
-        hdrs["User-Agent"] = ua(_c0)
+        hdrs = {k: v for k, v in self.headers.items()
+                if k.lower() not in DROP and k.lower() != "user-agent"}
+        hdrs["User-Agent"] = _resolve_user_agent(self.headers, _c0)
         hdrs["Host"] = up_host(_c0)
         if body:
             hdrs["Content-Length"] = str(len(body))
@@ -2557,7 +2664,8 @@ class H(http.server.BaseHTTPRequestHandler):
                         try:
                             body2, info2 = rewrite_body(orig_body, self.path, budget_scale=0.55,
                                                        auth=self.headers.get("Authorization"), session=_sess,
-                                                       deadline=budget_deadline, fold_session=_hdr_sess)
+                                                       deadline=budget_deadline, fold_session=_hdr_sess,
+                                                       user_agent=_req_ua)
                         except Exception:
                             body2 = body
                         if body2 != body:
@@ -2691,7 +2799,7 @@ class H(http.server.BaseHTTPRequestHandler):
         try:
             if json_body is not None:
                 if json_body:
-                    meter.feed(json_body)
+                    meter.feed_json(json_body)
                     self.wfile.write(b"%X\r\n%s\r\n" % (len(json_body), json_body))
                     self.wfile.flush()
             elif prefix:
@@ -2739,8 +2847,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 if _in or _ca:
                     _hit = (_ca * 100.0 / _in) if _in else 0.0
                     log("CACHE model=%s input=%d cached=%d hit=%.1f%% session=%s"
-                        % (_model, _in, _ca, _hit, str(_sess)[:12]))
-                    stats_add(_model, _sess, self.path, r.status, _in, _ca, _out)
+                        % (_model, _in, _ca, _hit, str(_stats_sess)[:16]))
+                    stats_add(_model, _stats_sess, self.path, r.status, _in, _ca, _out)
             except Exception as e:
                 log("!! cache meter err %r" % (e,))
             try:
@@ -2820,10 +2928,10 @@ if __name__ == "__main__":
     lp = int(os.environ.get("XCAPI_GATEWAY_PORT") or c.get("listen_port") or LISTEN_PORT)
     srv = _Srv((lh, lp), H, control_token=_control_token())
     srv.daemon_threads = True
-    log("LISTEN %s:%d -> %s://%s:%s  UA=%s  mode=%s unit_limit=%s tail_units=%s enabled=%s"
+    log("LISTEN %s:%d -> %s://%s:%s  UA=%s preserve_ua=%s  mode=%s unit_limit=%s tail_units=%s enabled=%s"
         % (lh, lp, c.get("up_scheme") or "https", c.get("up_host") or UP_HOST,
-           c.get("up_port") or UP_PORT, ua(c), c.get("mode"), c.get("unit_limit"),
-           c.get("tail_units"), c.get("enabled")))
+           c.get("up_port") or UP_PORT, ua(c), bool(c.get("preserve_client_ua", False)),
+           c.get("mode"), c.get("unit_limit"), c.get("tail_units"), c.get("enabled")))
     try:
         srv.serve_forever()
     finally:
